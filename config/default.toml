@@ -14,12 +14,13 @@ memory_warning = 80
 memory_critical = 90
 
 # Swap thresholds (percentage)
-swap_warning = 50
-swap_critical = 75
+swap_warning = 75
+swap_critical = 90
 
 # Load average thresholds (absolute values)
-# Warning: Mac Mini M2 has 8 cores, so load > 8 means oversubscribed
-load_warning = 10.0
+# Mac Mini M2 has 12 cores (8P + 4E). For heavy AI dev workloads with multiple
+# CC sessions and context compaction, load 15-20 is normal operating range.
+load_warning = 20.0
 load_critical = 50.0
 
 # Memory growth rate (GB per hour) - detects slow leaks
@@ -33,7 +34,13 @@ memory_growth_rate_critical = 5.0
 process_watchlist = ["ghostty", "Arc", "node", "Electron", "Claude"]
 
 # Only flag watched processes if they exceed this memory (MB)
-process_memory_threshold_mb = 2000
+# and the system is under pressure or memory is growing fast
+# Note: Chromium browsers (Arc, Chrome) routinely use 3-6GB with normal tab counts
+process_memory_threshold_mb = 5000
+
+# Always flag watched processes if they exceed this memory (MB),
+# even if system-wide pressure is low
+process_memory_critical_threshold_mb = 12000
 
 # Minimum time between notifications for same issue (minutes)
 # Prevents notification spam

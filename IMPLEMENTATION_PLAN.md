@@ -2,8 +2,8 @@
 
 **Project**: system-sentinel
 **Created**: 2026-01-11
-**Updated**: 2026-01-15 10:25 CET (v2.2 - Intelligent Tier 0 live)
-**Status**: Phase 2 Complete - Intelligent Damping & Correlation Operational
+**Updated**: 2026-01-16 (v2.3 - Phase 7 Neural Engine monitoring)
+**Status**: Phase 6 Complete, Phase 7 Partial - Neural Engine & MCP Tools Active
 **Origin**: Post-mortem from Ghostty 70GB memory leak incident
 
 ---
@@ -94,6 +94,17 @@ Pure Rust threshold and rate-of-change detection. No LLM calls.
 - Load average > 10 (warning) / 50 (critical)
 - Memory growth > 2 GB/hr (warning) / 5 GB/hr (critical)
 - Watchlist process > configured threshold
+
+**⚠️ Workload Context** (Jan 2026): On this machine, 5-10 concurrent Claude Code sessions is **normal usage**. Each CC session spawns ~5-6 MCP servers (Graphiti, Exa, Magic, Playwright, etc.). Expect:
+- 40-60 MCP processes total (node, python)
+- 30-50 language servers (TypeScript, Pyright, Ruby LSP)
+- Memory 70-85%, Swap 30-80% under normal load
+- "Ghostty (Group)" aggregation includes all processes running IN Ghostty terminals
+
+**True anomalies** (vs normal high utilization):
+- Sustained growth >5 GB/hr for 30+ minutes
+- Single process >10GB (leak pattern)
+- System unresponsiveness despite normal metrics
 
 **Actions**: Update menu bar icon, show Hammerspoon notification
 
@@ -445,9 +456,11 @@ Next step: `launchctl load` the plist, then test notifications work.
 - [x] **Auditory Awareness**: Integration with `tts_daemon` for spoken alerts.
 - [x] **Sound Hints**: Warning vs Critical sound effects.
 
-### Phase 2.5: Intelligence Polish (Next)
-- [ ] **Bundle Name Resolution**: Resolve generic names (Electron, java) to human names (Code, PyCharm).
-- [ ] **Dynamic Thresholding**: Store baseline metrics to auto-adjust thresholds.
+### Phase 2.5: Intelligence Polish (Partial ✅)
+- [x] **Bundle Name Resolution**: Resolve generic names (Electron, java, com.*) to human names (Jan 16, 2026)
+  - Added known_mappings lookup table for system processes (OrbStack VM, Docker VM, etc.)
+  - Enhanced pattern matching for Chrome/CEF helpers
+- [ ] **Dynamic Thresholding**: Store baseline metrics to auto-adjust thresholds (future)
 
 ### Phase 3: Menu Bar App (Tauri 2.0) - COMPLETE ✅
 - [x] Tauri project setup and IPC infrastructure (Unix socket `/tmp/system-sentinel.soc`)
@@ -458,7 +471,7 @@ Next step: `launchctl load` the plist, then test notifications work.
 
 **Known Issues**:
 - ~~Tray icon white~~ - Fixed: call `set_icon_as_template(false)` after build
-- **Menu click bug**: Left-click both opens menu AND toggles window. Fix: right-click for menu, left-click for toggle only.
+- ~~Menu click bug~~ - Fixed: `menu_on_left_click(false)` + explicit left-click handling
 
 **Status (2026-01-16)**: UI functional, daemon→UI IPC working, icon color fix pending.
 
@@ -544,20 +557,44 @@ System Sentinel fills the gap with intelligent anomaly detection + AI diagnosis.
 - [x] Async response handling with notification options
 - [x] Permission flow for risky action suggestions
 
-### Phase 6: Polish & Integration
-- [ ] **Custom MCP Server for Sentinel** - Expose tools to CC instance:
-  - `get_sentinel_summary` - Current metrics, top processes, recent alerts
-  - `get_memory_timeline` - Historical memory data for trend analysis
+### Phase 6: Custom MCP Server (COMPLETE ✅)
+
+**Implemented**: 2026-01-16
+**Location**: `mcp-server/sentinel_mcp.py`
+
+- [x] **Custom MCP Server for Sentinel** - Expose tools to CC instance:
+  - `get_sentinel_summary` - Current metrics, top processes, health state
+  - `get_memory_timeline` - Historical memory data (up to 30 min)
   - `get_process_details(pid)` - Deep dive on specific process
-  - Enables CC to access Sentinel data directly instead of via prompt injection
+  - `get_neural_engine_status` - Apple Silicon power/thermal metrics (Phase 7)
+  - Connects to daemon via Unix socket, caches latest metrics + history
+
+**Registration**: Add to `~/.claude.json` under `mcpServers`:
+```json
+"sentinel": {
+  "command": "/Users/fredrikbranstrom/Projects/system-sentinel/mcp-server/.venv/bin/python",
+  "args": ["/Users/fredrikbranstrom/Projects/system-sentinel/mcp-server/sentinel_mcp.py"]
+}
+```
+
+### Phase 7: Polish & Integration (PARTIAL ✅)
 - [ ] Graphiti integration (store incidents)
-- [ ] GPU/Neural Engine monitoring
+- [ ] Bundle MCP server as installable package
+- [x] **Neural Engine Monitoring** (implemented Jan 16, 2026):
+  - M2 has 16-core Neural Engine @ 15.8 TOPS
+  - `src/power.rs` - PowerMetrics struct with ANE, CPU, GPU power fields
+  - Thermal state from `pmset -g therm` (no sudo) - nominal/moderate/heavy/critical
+  - `is_ane_active()` - Heuristic detection via ML process names
+  - MCP tool: `get_neural_engine_status` exposes power metrics to CC
+  - **TODO**: IOReport FFI for actual power readings (currently thermal-only)
+  - Reference: https://github.com/vladkens/macmon (Rust IOReport implementation)
+- [ ] GPU monitoring (Metal Performance Shaders)
 - [ ] User preference learning
 - [ ] Cross-session pattern recognition
 
 **Process name resolution needed**: "com" = `com.apple.Virtualization.VirtualMachine` (OrbStack), "node" = CC MCP servers
 
-### Phase 7: Intelligent Automation (Future Vision)
+### Phase 8: Intelligent Automation (Future Vision)
 - [ ] **Auto-GitHub Issue Submission**: When detecting patterns matching known bugs
   - Detect Ghostty memory leak pattern → draft GitHub issue with diagnostic data
   - Include system specs, memory timeline, repro conditions
@@ -591,7 +628,7 @@ memory_warning = 80
 memory_critical = 90
 swap_warning = 50
 swap_critical = 75
-load_warning = 10.0
+load_warning = 20.0  # Raised for multi-CC-session workloads
 load_critical = 50.0
 memory_growth_rate_warning = 2.0
 memory_growth_rate_critical = 5.0

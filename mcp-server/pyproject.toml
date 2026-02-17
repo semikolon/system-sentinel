@@ -1,0 +1,11 @@
+[project]
+name = "sentinel-mcp"
+version = "0.1.0"
+description = "MCP server exposing System Sentinel metrics to Claude Code"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.0.0",
+]
+
+[project.scripts]
+sentinel-mcp = "sentinel_mcp:main"

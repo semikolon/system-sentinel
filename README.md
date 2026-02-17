@@ -10,6 +10,7 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
 - **Auditory Awareness**: 
     - **Narration**: Integrated with `tts_daemon` for brief, spoken status updates via Unix socket.
     - **Sound Hints**: Distinct auditory signals for Warning vs. Critical states (Ominous vs. Subtle).
+    - **CC Session Summary**: When Claude Code is running, narrations prefer “N CC sessions; top project at X GB.”
 - **Auto-Discovery**: Automatically groups and tracks memory for process families (Ghostty, Electron, etc.).
 
 ## Configuration

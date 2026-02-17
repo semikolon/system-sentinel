@@ -8,6 +8,7 @@ mod detector;
 mod metrics;
 mod narration;
 mod notifier;
+mod power;
 mod server;
 
 use anyhow::Result;

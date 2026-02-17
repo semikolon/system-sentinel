@@ -359,19 +359,41 @@ impl AnomalyDetector {
     fn check_process_watchlist(&self, metrics: &SystemMetrics) -> Option<Anomaly> {
         let watchlist = &self.config.detection.process_watchlist;
         let threshold_mb = self.config.detection.process_memory_threshold_mb;
+        let critical_threshold_mb = self.config.detection.process_memory_critical_threshold_mb;
+        let high_pressure = metrics.memory_percent >= self.config.thresholds.memory_critical
+            || metrics.swap_percent >= self.config.thresholds.swap_critical;
+        let growth_pressure = metrics
+            .memory_growth_rate
+            .map_or(false, |rate| rate >= self.config.thresholds.memory_growth_rate_warning);
 
         // Check both raw top processes and aggregated processes
         let mut all_to_check = metrics.top_processes.clone();
         all_to_check.extend(metrics.aggregated_processes.clone());
 
         for proc in all_to_check {
+            // Skip container apps (terminals) - high memory is expected, not anomalous
+            if proc.name.contains("(Container)") {
+                continue;
+            }
+
             let proc_name_lower = proc.name.to_lowercase();
 
             for watched in watchlist {
                 if proc_name_lower.contains(&watched.to_lowercase()) {
-                    if proc.memory_mb >= threshold_mb as f64 {
-                        let name = proc.human_name();
+                    let name = proc.human_name();
 
+                    if proc.memory_mb >= critical_threshold_mb as f64 {
+                        return Some(Anomaly {
+                            anomaly_type: AnomalyType::ProcessWatchlist,
+                            level: AlertLevel::Critical,
+                            message: format!("Runaway App: {} ({:.0}GB)", name, proc.memory_mb / 1024.0),
+                            details: vec![],
+                            narration_message: format!("Process {} memory critical.", name),
+                            sound_hint: Some("sounds/unused/Futuristic Hum 2133.wav".to_string()),
+                        });
+                    }
+
+                    if proc.memory_mb >= threshold_mb as f64 && (high_pressure || growth_pressure) {
                         return Some(Anomaly {
                             anomaly_type: AnomalyType::ProcessWatchlist,
                             level: AlertLevel::Warning,
@@ -422,6 +444,21 @@ impl AnomalyDetector {
 
     /// Get string describing the top memory user: "Ghostty (1GB)"
     fn get_memory_culprit(&self, metrics: &SystemMetrics) -> String {
+        if !metrics.cc_sessions.is_empty() {
+            let total_sessions: u32 = metrics.cc_sessions.iter().map(|s| s.sessions).sum();
+            let mut sessions = metrics.cc_sessions.clone();
+            sessions.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+
+            if let Some(top) = sessions.first() {
+                return format!(
+                    "{} CC sessions running. {} at {:.1}GB",
+                    total_sessions,
+                    top.project,
+                    top.memory_mb / 1024.0
+                );
+            }
+        }
+
         let mut all_procs = metrics.top_processes.clone();
         all_procs.extend(metrics.aggregated_processes.clone());
         
@@ -442,14 +479,12 @@ impl AnomalyDetector {
     fn get_cpu_culprit(&self, metrics: &SystemMetrics) -> String {
         let mut all_procs = metrics.top_processes.clone();
         all_procs.extend(metrics.aggregated_processes.clone());
-        
+
         // Sort by CPU descending
         all_procs.sort_by(|a, b| b.cpu_usage.partial_cmp(&a.cpu_usage).unwrap_or(std::cmp::Ordering::Equal));
 
         if let Some(top) = all_procs.first() {
-            let name = top.human_name();
-
-            format!("{} ({:.0}%)", name, top.cpu_usage)
+            format!("{} ({:.0}%)", top.human_name(), top.cpu_usage)
         } else {
             "Unknown".to_string()
         }
@@ -481,6 +516,8 @@ mod tests {
             top_processes: vec![],
             aggregated_processes: vec![],
             memory_growth_rate: growth,
+            power_metrics: None,
+            cc_sessions: vec![],
         }
     }
 

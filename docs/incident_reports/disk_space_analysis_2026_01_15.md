@@ -317,6 +317,35 @@ Docker.raw reduced from 27GB → 1.7GB. Graphiti data preserved (3.7KB in falkor
 
 ---
 
+## Addendum (2026-01-22): Recurring Low Disk + Docker Hang
+
+**Current state**:
+- Boot disk free ~5.0GiB (`df -h /`).
+- Docker daemon hung: `docker system df -v` and `docker volume ls` time out; `docker info` prints client data then hangs at server.
+- Docker.raw is **not** the main space consumer right now:
+  - Logical size 228G (sparse file); **physical size 4.0G**.
+  - `~/Library/Containers/com.docker.docker` total: **4.0G**.
+
+**Largest current consumers outside Docker**:
+- Claude Desktop VM bundle:
+  - `~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/rootfs.img` **10G**
+  - Disk image with an MBR partition table; fully allocated (not sparse).
+- Chrome on-device model:
+  - `~/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel/2025.8.8.1141` **4.0G**
+- Chrome Default profile (4.4G), dominated by:
+  - `Default/Service Worker` **2.2G**
+  - `Default/File System` **823M**
+  - `Default/WebStorage` **596M**
+  - `Default/IndexedDB` **533M**
+
+**Cleanup completed in this session**:
+- `cargo clean` in `system-sentinel/` removed **~576.4MiB**
+- `cargo clean` in `sentinel-ui/src-tauri/` removed **~5.6GiB**
+
+**Note**: Do **not** prune Docker while the daemon is hung. Once Docker is healthy, clear the Kamal buildx builder + volumes (see "Prevention Strategy") to avoid future cache bloat.
+
+---
+
 ## Next Steps: Docker Infrastructure Migration
 
 **Decision (2026-01-15)**: Migrate to OrbStack + Knot for long-term Docker health.

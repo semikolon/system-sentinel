@@ -57,6 +57,8 @@ pub struct DetectionConfig {
     pub process_watchlist: Vec<String>,
     #[serde(default = "default_process_memory_threshold_mb")]
     pub process_memory_threshold_mb: u64,
+    #[serde(default = "default_process_memory_critical_threshold_mb")]
+    pub process_memory_critical_threshold_mb: u64,
     #[serde(default = "default_notification_cooldown_minutes")]
     pub notification_cooldown_minutes: u64,
     #[serde(default = "default_persistent_breach_threshold")]
@@ -80,9 +82,9 @@ fn default_check_interval() -> u64 { 30 }
 fn default_log_file() -> String { "~/.local/share/system-sentinel/sentinel.log".to_string() }
 fn default_memory_warning() -> f64 { 80.0 }
 fn default_memory_critical() -> f64 { 90.0 }
-fn default_swap_warning() -> f64 { 80.0 }
-fn default_swap_critical() -> f64 { 95.0 }
-fn default_load_warning() -> f64 { 10.0 }
+fn default_swap_warning() -> f64 { 75.0 }
+fn default_swap_critical() -> f64 { 90.0 }
+fn default_load_warning() -> f64 { 20.0 }
 fn default_load_critical() -> f64 { 50.0 }
 fn default_memory_growth_rate_warning() -> f64 { 3.0 }
 fn default_memory_growth_rate_critical() -> f64 { 8.0 }
@@ -90,7 +92,8 @@ fn default_recovery_margin() -> f64 { 5.0 }
 fn default_process_watchlist() -> Vec<String> {
     vec!["ghostty".to_string(), "Arc".to_string(), "node".to_string(), "Electron".to_string()]
 }
-fn default_process_memory_threshold_mb() -> u64 { 2000 }
+fn default_process_memory_threshold_mb() -> u64 { 5000 }
+fn default_process_memory_critical_threshold_mb() -> u64 { 12000 }
 fn default_notification_cooldown_minutes() -> u64 { 20 }
 fn default_persistent_breach_threshold() -> u32 { 3 }
 fn default_use_hammerspoon() -> bool { true }
@@ -129,6 +132,7 @@ impl Default for DetectionConfig {
         Self {
             process_watchlist: default_process_watchlist(),
             process_memory_threshold_mb: default_process_memory_threshold_mb(),
+            process_memory_critical_threshold_mb: default_process_memory_critical_threshold_mb(),
             notification_cooldown_minutes: default_notification_cooldown_minutes(),
             persistent_breach_threshold: default_persistent_breach_threshold(),
         }

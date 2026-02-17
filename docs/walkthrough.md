@@ -16,9 +16,15 @@ Prevents "flapping" alerts when a metric hovers exactly at the threshold.
 
 ### 3. Cross-Metric Correlation
 Sentinel now understands the difference between "using memory" and "running out of memory."
-- **How it works**: **Memory Growth** alerts are now **muted** unless the system is also under pressure (Memory > 80% or Swap > 80%). 
+- **How it works**: **Memory Growth** alerts are now **muted** unless the system is also under pressure (Memory > 80% or Swap > 80%).
 - **Exception**: If growth is extreme (> 10GB/h), it will always alert.
 - **Benefit**: Normal development work that temporarily uses more RAM is ignored until it actually impacts system health.
+
+### 3a. Plateau Detection (Feb 2026)
+Growth rate detection now distinguishes "burst then plateau" from sustained leaks.
+- **How it works**: The regression is computed over the full 30-minute window AND separately over the most recent ~5–10 minutes. If the recent slope is less than 30% of the overall slope, the growth has plateaued and the near-zero recent slope is reported instead.
+- **Why**: A burst of allocations (e.g., CC context compaction, browser loading heavy pages) followed by stabilization would previously report high GB/hr growth even though memory stopped increasing. This caused false positive growth alerts.
+- **Benefit**: Only sustained, ongoing growth triggers alerts. Temporary spikes that level off are silently ignored.
 
 ### 4. Correlated Swap Alerting
 Specifically addresses macOS opportunistic swapping.
@@ -30,6 +36,7 @@ Auditory awareness via your existing `tts_daemon`.
 - **How it works**: Sentinel now talks to `/tmp/claude-tts-daemon.sock` to queue brief (4-5 word) alerts.
 - **Benefit**: You'll hear "Memory critical, Ghostty 3 gigabytes" even if you're not looking at the screen.
 - **Queueing**: Narrations are queued and serialized; Sentinel will never speak over other narrations.
+- **CC Sessions**: If Claude Code is running, narration prefers “N CC sessions; top project at X GB.”
 
 ### 7. Auditory Distinction (Warning vs. Critical)
 The sentinel now provides sound "hints" to the daemon for immediate severity awareness.
@@ -52,12 +59,11 @@ I've added a test suite to [detector.rs](file:///Users/fredrikbranstrom/Projects
 - [x] **test_inhibition**: Verified Growth is muted when Memory is high.
 - [x] **test_swap_correlation**: Verified swap alerts are suppressed when memory is low.
 
-### Live Status
-The updated sentinel service is running with all phases (1-5) active. It is successfully monitoring system health, correlating swap usage with memory pressure, inhibiting redundant alerts, and narrating critical events via the background daemon.
-```bash
-launchctl list | grep system-sentinel
-# Result: Running with PID 31869
-```
+### Threshold Tuning (Feb 2026)
+Thresholds calibrated for heavy AI development workloads (multiple CC sessions, Chromium browsers):
+- **Swap**: Warning 75%, Critical 90% (macOS uses swap opportunistically — lower thresholds cause noise)
+- **Process watchlist**: Warning 5GB, Critical 12GB (Chromium browsers routinely use 3–6GB with normal tab counts)
+- **Load**: Warning 20, Critical 50 (M2 with 12 cores; 15–20 is normal with concurrent CC sessions)
 
-## Next Steps
-- **Phase 4: Percentile Baselines**: The system is ready for auto-tuning logic. Once it collects 24 hours of data, we can implement the logic to automatically set thresholds based on your specific "98th percentile" of usage.
+### Live Status
+The sentinel runs as `~/.local/bin/system-sentinel` with config at `~/.config/system-sentinel/config.toml`.

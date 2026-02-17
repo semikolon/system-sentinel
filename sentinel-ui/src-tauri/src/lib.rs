@@ -6,7 +6,7 @@ use tokio::process::Command as TokioCommand;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent, TrayIconId};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId};
 use tracing::{error, info, warn};
 
 const TRAY_ID: &str = "sentinel-tray";
@@ -105,10 +105,12 @@ pub fn run() {
             )?;
 
             // Build tray with initial healthy icon
+            // menu_on_left_click(false) = right-click shows menu, left-click toggles window
             let tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(load_tray_icon(HealthState::Healthy))
                 .tooltip("System Sentinel - Healthy")
                 .menu(&tray_menu)
+                .menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
@@ -121,7 +123,13 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { .. } = event {
+                    // Only toggle window on left-click release
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = if window.is_visible().unwrap_or(false) {

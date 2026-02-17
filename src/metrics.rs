@@ -5,6 +5,8 @@ use sysinfo::{System, ProcessesToUpdate, MemoryRefreshKind, ProcessRefreshKind};
 use serde::{Serialize, Deserialize};
 use tracing::debug;
 
+use crate::power::PowerMetrics;
+
 /// Snapshot of system metrics at a point in time
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMetrics {
@@ -34,6 +36,20 @@ pub struct SystemMetrics {
 
     // Memory growth rate (GB/hour, calculated from history)
     pub memory_growth_rate: Option<f64>,
+
+    // Power and thermal metrics (Neural Engine, CPU, GPU)
+    pub power_metrics: Option<PowerMetrics>,
+
+    // Claude Code sessions aggregated by project
+    pub cc_sessions: Vec<CcSessionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CcSessionInfo {
+    pub project: String,
+    pub sessions: u32,
+    pub memory_bytes: u64,
+    pub memory_mb: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,11 +69,32 @@ impl ProcessInfo {
     pub fn human_name(&self) -> String {
         let name = self.name.replace(" (Group)", "");
 
+        // Known process name mappings (for processes without .app paths)
+        let known_mappings: &[(&str, &str)] = &[
+            ("com.apple.Virtualization.VirtualMachine", "OrbStack VM"),
+            ("com.docker.virtualization", "Docker VM"),
+            ("VTDecoderXPCService", "Video Decoder"),
+            ("MTLCompilerService", "Metal Compiler"),
+            ("distnoted", "Notification Daemon"),
+            ("trustd", "Security Trust"),
+            ("cfprefsd", "Preferences Daemon"),
+            ("WindowServer", "Window Server"),
+            ("kernel_task", "macOS Kernel"),
+        ];
+
+        // Check known mappings first
+        for (pattern, friendly) in known_mappings {
+            if name.contains(pattern) || self.exe.as_ref().map_or(false, |e| e.contains(pattern)) {
+                return friendly.to_string();
+            }
+        }
+
         // Heuristics for generic names that are often just runners for a real app
         let names_to_resolve = [
-            "Electron", "Electron Helper", "java", "Python", "node", "ruby", "Web Content"
+            "Electron", "Electron Helper", "java", "Python", "node", "ruby", "Web Content",
+            "Google Chrome Helper", "CEF Helper", "Chromium Helper"
         ];
-        
+
         let needs_resolution = names_to_resolve.iter().any(|&n| name.contains(n));
 
         if needs_resolution && self.exe.is_some() {
@@ -163,6 +200,7 @@ impl MetricsCollector {
         }
 
         let memory_growth_rate = self.calculate_growth_rate();
+        let cc_sessions = self.collect_cc_sessions();
 
         debug!(
             "Metrics collected: mem={:.1}%, swap={:.1}%, load={:.1}",
@@ -184,6 +222,8 @@ impl MetricsCollector {
             top_processes,
             aggregated_processes: Vec::new(), // Initialized as empty, can be populated if needed
             memory_growth_rate,
+            power_metrics: PowerMetrics::collect(),
+            cc_sessions,
         }
     }
 
@@ -247,15 +287,21 @@ impl MetricsCollector {
             }
         }
 
+        // Terminal emulators aggregate children but are marked as containers
+        // (detector will skip alerting on container apps)
+        const TERMINAL_APPS: &[&str] = &[
+            "Ghostty", "iTerm2", "Terminal", "Alacritty", "kitty", "WezTerm", "Hyper"
+        ];
+
          let mut aggregated = Vec::new();
         for (app_name, roots) in app_roots {
              let mut total_bytes = 0;
              let mut total_cpu = 0.0;
              let mut processed_pids = std::collections::HashSet::new();
-             
+
              for root_pid in roots {
                 let mut stack = vec![root_pid];
-                
+
                 while let Some(pid) = stack.pop() {
                     if !processed_pids.insert(pid) { continue; }
 
@@ -270,10 +316,14 @@ impl MetricsCollector {
              }
 
              if total_bytes > 0 {
+                // Mark terminal apps as containers so detector can skip alerting on them
+                let is_terminal = TERMINAL_APPS.iter().any(|t| app_name.eq_ignore_ascii_case(t));
+                let suffix = if is_terminal { " (Container)" } else { " (Group)" };
+
                 aggregated.push(ProcessInfo {
                     pid: 0, // Virtual PID for group
                     parent_pid: None,
-                    name: format!("{} (Group)", app_name), // e.g. "Ghostty (Group)"
+                    name: format!("{}{}", app_name, suffix),
                     memory_bytes: total_bytes,
                     memory_mb: total_bytes as f64 / 1024.0 / 1024.0,
                     cpu_usage: total_cpu,
@@ -286,43 +336,112 @@ impl MetricsCollector {
         metrics
     }
 
-    /// Calculate memory growth rate in GB/hour from historical data
-    /// Uses Linear Least Squares Regression to be robust against noise.
+    /// Calculate memory growth rate in GB/hour from historical data.
+    /// Uses Linear Least Squares Regression with plateau detection:
+    /// compares overall slope against recent slope to distinguish
+    /// "burst then plateau" (not a leak) from "sustained growth" (real leak).
     fn calculate_growth_rate(&self) -> Option<f64> {
-        let n = self.memory_history.len() as f64;
+        let n = self.memory_history.len();
+        // Need at least 3 minutes of data (6 samples at 30s intervals)
+        if n < 6 {
+            return None;
+        }
+
+        let overall_slope = self.slope_of_range(0, n)?;
+
+        // Negative or zero growth — not a concern, pass through
+        if overall_slope <= 0.0 {
+            return Some(overall_slope);
+        }
+
+        // Check recent trend: last ~5 minutes (10 samples) or last third, whichever is larger
+        let recent_start = n.saturating_sub((n / 3).max(10));
+        if n - recent_start < 4 {
+            // Not enough recent data to judge — trust overall slope
+            return Some(overall_slope);
+        }
+
+        let recent_slope = self.slope_of_range(recent_start, n)?;
+
+        // If recent slope is <30% of overall slope, growth has plateaued.
+        // Report the recent (near-zero) slope instead, which won't trigger alerts.
+        if recent_slope < overall_slope * 0.3 {
+            debug!(
+                "Growth plateau detected: overall={:.1}GB/h, recent={:.1}GB/h — suppressing",
+                overall_slope, recent_slope
+            );
+            return Some(recent_slope);
+        }
+
+        Some(overall_slope)
+    }
+
+    /// Compute least-squares slope (GB/hour) over a sub-range of memory_history.
+    fn slope_of_range(&self, start: usize, end: usize) -> Option<f64> {
+        let slice: Vec<_> = self.memory_history.iter().skip(start).take(end - start).collect();
+        let n = slice.len() as f64;
         if n < 2.0 {
             return None;
         }
 
-        let (oldest_time, _) = self.memory_history.front()?;
-        
-        // Convert to relative time (hours) and memory (GB) points
+        let (base_time, _) = slice.first()?;
+
         let mut x_sum = 0.0;
         let mut y_sum = 0.0;
         let mut xy_sum = 0.0;
         let mut xx_sum = 0.0;
 
-        for (time, mem) in &self.memory_history {
-            let x = (*time - *oldest_time).num_seconds() as f64 / 3600.0; // Hours since start of window
-            let y = *mem as f64 / 1024.0 / 1024.0 / 1024.0; // GB
-
+        for (time, mem) in &slice {
+            let x = (*time - *base_time).num_seconds() as f64 / 3600.0;
+            let y = *mem as f64 / 1024.0 / 1024.0 / 1024.0;
             x_sum += x;
             y_sum += y;
             xy_sum += x * y;
             xx_sum += x * x;
         }
 
-        // Linear least squares slope: (N∑xy - ∑x∑y) / (N∑x² - (∑x)²)
         let numerator = n * xy_sum - x_sum * y_sum;
         let denominator = n * xx_sum - x_sum * x_sum;
 
         if denominator.abs() < 1e-9 {
-            return None; 
+            return None;
         }
 
-        let slope_gb_per_hour = numerator / denominator;
-        
-        Some(slope_gb_per_hour)
+        Some(numerator / denominator)
+    }
+
+    fn collect_cc_sessions(&self) -> Vec<CcSessionInfo> {
+        use std::collections::HashMap;
+
+        let mut per_project: HashMap<String, (u32, u64)> = HashMap::new();
+
+    for proc in self.system.processes().values() {
+        if !is_cc_session(proc) {
+            continue;
+        }
+
+        let (project, source) = project_from_process(proc)
+            .unwrap_or_else(|| ("Unknown".to_string(), "unknown"));
+        debug!(
+            "CC session project resolved: pid={} project={} source={}",
+            proc.pid().as_u32(),
+            project,
+            source
+        );
+        let entry = per_project.entry(project).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += proc.memory();
+    }
+
+        per_project
+            .into_iter()
+            .map(|(project, (sessions, memory_bytes))| CcSessionInfo {
+                project,
+                sessions,
+                memory_bytes,
+                memory_mb: memory_bytes as f64 / 1024.0 / 1024.0,
+            })
+            .collect()
     }
 
 
@@ -359,5 +478,158 @@ impl MetricsCollector {
 impl Default for MetricsCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn is_cc_session(proc: &sysinfo::Process) -> bool {
+    let name = proc.name().to_string_lossy().to_lowercase();
+    let cmdline = proc
+        .cmd()
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    if cmdline.contains("claude-tts-daemon") || cmdline.contains("tts_daemon") {
+        return false;
+    }
+
+    if name == "claude" || name.contains("claude") {
+        return true;
+    }
+
+    cmdline.contains(" claude")
+}
+
+fn project_from_process(proc: &sysinfo::Process) -> Option<(String, &'static str)> {
+    let cmdline = proc
+        .cmd()
+        .iter()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let cwd = proc.cwd().map(|p| p.to_string_lossy().to_string());
+
+    project_from_cmdline(&cmdline, cwd.as_deref())
+}
+
+fn project_from_cmdline(cmdline: &[String], cwd: Option<&str>) -> Option<(String, &'static str)> {
+    for arg in cmdline {
+        if let Some(project_dir) = extract_project_dir_from_transcript_arg(arg) {
+            let name = std::path::Path::new(&project_dir)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string());
+            if let Some(name) = name {
+                return Some((name, "transcript"));
+            }
+        }
+    }
+
+    let mut add_dir: Option<String> = None;
+    for (idx, arg) in cmdline.iter().enumerate() {
+        if arg == "--add-dir" {
+            if let Some(next) = cmdline.get(idx + 1) {
+                add_dir = Some(next.clone());
+                break;
+            }
+        } else if let Some(stripped) = arg.strip_prefix("--add-dir=") {
+            add_dir = Some(stripped.to_string());
+            break;
+        }
+    }
+
+    let (path, source) = if let Some(dir) = add_dir {
+        (Some(dir), "add-dir")
+    } else {
+        (cwd.map(|p| p.to_string()), "cwd")
+    };
+
+    path.and_then(|p| {
+        std::path::Path::new(&p)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .map(|name| (name, source))
+    })
+}
+
+fn extract_project_dir_from_transcript_arg(arg: &str) -> Option<String> {
+    use std::path::Path;
+
+    let path = Path::new(arg);
+    let parts = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+
+    for window in parts.windows(3) {
+        if window[0] == ".claude" && window[1] == "projects" {
+            let encoded = &window[2];
+            if encoded.starts_with('-') {
+                let decoded = format!("/{}", encoded.trim_start_matches('-').replace('-', "/"));
+                return Some(decoded);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transcript_path_project_extraction() {
+        let arg = "/Users/fredrikbranstrom/.claude/projects/-Users-fredrikbranstrom-dotfiles/abc.jsonl";
+        let project = project_from_cmdline(&vec![arg.to_string()], None)
+            .expect("expected project from transcript");
+        assert_eq!(project.0, "dotfiles");
+        assert_eq!(project.1, "transcript");
+    }
+
+    #[test]
+    fn test_add_dir_project_extraction() {
+        let cmdline = vec![
+            "claude".to_string(),
+            "--add-dir".to_string(),
+            "/Users/fredrikbranstrom/Projects/system-sentinel".to_string(),
+        ];
+        let project = project_from_cmdline(&cmdline, None).expect("expected add-dir project");
+        assert_eq!(project.0, "system-sentinel");
+        assert_eq!(project.1, "add-dir");
+    }
+
+    #[test]
+    fn test_add_dir_equals_project_extraction() {
+        let cmdline = vec![
+            "claude".to_string(),
+            "--add-dir=/Users/fredrikbranstrom/dotfiles".to_string(),
+        ];
+        let project = project_from_cmdline(&cmdline, None).expect("expected add-dir project");
+        assert_eq!(project.0, "dotfiles");
+        assert_eq!(project.1, "add-dir");
+    }
+
+    #[test]
+    fn test_cwd_fallback_project_extraction() {
+        let cmdline = vec!["claude".to_string()];
+        let project = project_from_cmdline(&cmdline, Some("/Users/fredrikbranstrom/Projects/alpha"))
+            .expect("expected cwd project");
+        assert_eq!(project.0, "alpha");
+        assert_eq!(project.1, "cwd");
+    }
+
+    #[test]
+    fn test_transcript_precedence_over_add_dir() {
+        let cmdline = vec![
+            "claude".to_string(),
+            "--add-dir".to_string(),
+            "/Users/fredrikbranstrom/Projects/system-sentinel".to_string(),
+            "/Users/fredrikbranstrom/.claude/projects/-Users-fredrikbranstrom-dotfiles/abc.jsonl"
+                .to_string(),
+        ];
+        let project = project_from_cmdline(&cmdline, None).expect("expected transcript project");
+        assert_eq!(project.0, "dotfiles");
+        assert_eq!(project.1, "transcript");
     }
 }
