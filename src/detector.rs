@@ -203,7 +203,8 @@ impl AnomalyDetector {
         let recovery = thresholds.recovery_margin;
 
         // Apply Correlation: Suppress swap alerts if memory pressure is low (macOS opportunistic swapping)
-        if metrics.memory_percent <= 80.0 {
+        // macOS aggressively uses swap even at moderate memory usage - only alert when memory is genuinely high
+        if metrics.memory_percent <= 85.0 {
             return None;
         }
 
@@ -451,7 +452,7 @@ impl AnomalyDetector {
 
             if let Some(top) = sessions.first() {
                 return format!(
-                    "{} CC sessions running. {} at {:.1}GB",
+                    "{} Claude sessions running. {} at {:.1}GB",
                     total_sessions,
                     top.project,
                     top.memory_mb / 1024.0
