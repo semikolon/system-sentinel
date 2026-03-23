@@ -7,10 +7,11 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
     - **Hysteresis**: Prevents alert "flapping" by using recovery margins.
     - **Cross-Metric Correlation**: Mutes growth alerts unless the system is actually under memory or swap pressure.
     - **Correlated Swap Alerting**: Suppresses swap alerts if RAM usage is low (opportunistic swap).
-- **Auditory Awareness**: 
+- **Auditory Awareness**:
     - **Narration**: Integrated with `tts_daemon` for brief, spoken status updates via Unix socket.
     - **Sound Hints**: Distinct auditory signals for Warning vs. Critical states (Ominous vs. Subtle).
-    - **CC Session Summary**: When Claude Code is running, narrations prefer “N CC sessions; top project at X GB.”
+    - **Claude Session Summary**: When Claude Code is running, narrations prefer “N Claude sessions; top project at X GB.”
+    - **Idle Suppression**: Detects user idle via macOS HIDIdleTime; suppresses narrations when user is away. Fresh alert fires naturally on return if conditions still warrant it.
 - **Auto-Discovery**: Automatically groups and tracks memory for process families (Ghostty, Electron, etc.).
 
 ## Configuration

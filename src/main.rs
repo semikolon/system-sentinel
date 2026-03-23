@@ -5,6 +5,7 @@
 
 mod config;
 mod detector;
+mod idle;
 mod metrics;
 mod narration;
 mod notifier;
@@ -60,7 +61,8 @@ async fn main() -> Result<()> {
     // Main monitoring loop
     let mut check_interval = interval(Duration::from_secs(config.general.check_interval_seconds));
 
-    info!("Entering main monitoring loop");
+    let idle_threshold_secs = config.detection.idle_threshold_minutes * 60;
+    info!("Entering main monitoring loop (idle threshold: {}min)", config.detection.idle_threshold_minutes);
 
     loop {
         tokio::select! {
@@ -71,11 +73,20 @@ async fn main() -> Result<()> {
 
                 // Detect anomalies
                 if let Some(anomaly) = detector.check(&metrics) {
-                    warn!("Anomaly detected: {} - {}", anomaly.level, anomaly.message);
+                    // Skip narration if user is idle - they'll get a fresh alert when they return
+                    let user_idle = idle::seconds_since_last_input()
+                        .map(|s| s >= idle_threshold_secs)
+                        .unwrap_or(false);
 
-                    // Send notification
-                    if let Err(e) = notifier.send(&anomaly) {
-                        error!("Failed to send notification: {}", e);
+                    if user_idle {
+                        info!("Suppressed alert (user idle): {} - {}", anomaly.level, anomaly.message);
+                    } else {
+                        warn!("Anomaly detected: {} - {}", anomaly.level, anomaly.message);
+
+                        // Send notification
+                        if let Err(e) = notifier.send(&anomaly) {
+                            error!("Failed to send notification: {}", e);
+                        }
                     }
                 }
 

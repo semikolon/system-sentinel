@@ -63,6 +63,8 @@ pub struct DetectionConfig {
     pub notification_cooldown_minutes: u64,
     #[serde(default = "default_persistent_breach_threshold")]
     pub persistent_breach_threshold: u32,
+    #[serde(default = "default_idle_threshold_minutes")]
+    pub idle_threshold_minutes: u64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -96,6 +98,7 @@ fn default_process_memory_threshold_mb() -> u64 { 5000 }
 fn default_process_memory_critical_threshold_mb() -> u64 { 12000 }
 fn default_notification_cooldown_minutes() -> u64 { 20 }
 fn default_persistent_breach_threshold() -> u32 { 3 }
+fn default_idle_threshold_minutes() -> u64 { 10 }
 fn default_use_hammerspoon() -> bool { true }
 fn default_fallback_to_terminal_notifier() -> bool { true }
 fn default_warning_color() -> String { "#FFA500".to_string() }
@@ -135,6 +138,7 @@ impl Default for DetectionConfig {
             process_memory_critical_threshold_mb: default_process_memory_critical_threshold_mb(),
             notification_cooldown_minutes: default_notification_cooldown_minutes(),
             persistent_breach_threshold: default_persistent_breach_threshold(),
+            idle_threshold_minutes: default_idle_threshold_minutes(),
         }
     }
 }

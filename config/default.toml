@@ -10,12 +10,14 @@ log_file = "~/.local/share/system-sentinel/sentinel.log"
 
 [thresholds]
 # Memory thresholds (percentage of total RAM)
-memory_warning = 80
-memory_critical = 90
+# macOS compressed memory handles 80-90% gracefully on M2; only warn near limits
+memory_warning = 90
+memory_critical = 95
 
 # Swap thresholds (percentage)
-swap_warning = 75
-swap_critical = 90
+# macOS uses swap aggressively/opportunistically - high swap is normal
+swap_warning = 95
+swap_critical = 99
 
 # Load average thresholds (absolute values)
 # Mac Mini M2 has 12 cores (8P + 4E). For heavy AI dev workloads with multiple
@@ -44,7 +46,14 @@ process_memory_critical_threshold_mb = 12000
 
 # Minimum time between notifications for same issue (minutes)
 # Prevents notification spam
-notification_cooldown_minutes = 10
+notification_cooldown_minutes = 60
+
+# Consecutive breaches required before alerting (damping)
+persistent_breach_threshold = 5
+
+# Suppress narrations when user is idle (minutes)
+# Aligns with TTS daemon away_mode threshold; prevents overnight narration spam
+idle_threshold_minutes = 10
 
 [notification]
 # Use Hammerspoon alerts (requires Hammerspoon + hs CLI)
