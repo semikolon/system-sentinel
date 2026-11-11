@@ -5,6 +5,7 @@
 
 mod config;
 mod detector;
+mod enforcer;
 mod idle;
 mod metrics;
 mod narration;
@@ -40,6 +41,11 @@ async fn main() -> Result<()> {
 
     // Load configuration
     let config = Config::load()?;
+    if std::env::args().any(|a| a == "--enforcer-selftest") {
+        enforcer::selftest(&config);
+        return Ok(());
+    }
+    tokio::spawn(enforcer::run_loop(config.clone()));
     info!("Configuration loaded: check interval = {}s", config.general.check_interval_seconds);
 
     // Initialize components

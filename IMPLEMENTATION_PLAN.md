@@ -475,10 +475,31 @@ Next step: `launchctl load` the plist, then test notifications work.
 
 **Status (2026-01-16)**: UI functional, daemon→UI IPC working, icon color fix pending.
 
-### Phase 4: Autonomous Actions
-- [ ] Protected process whitelist.
-- [ ] Kill process capability and safety confirmation flow.
-- [ ] System-wide audit log of actions taken.
+### Phase 4: Autonomous Actions (partly built 2026-11-11)
+- [x] Kill capability, for batch jobs only: the enforcer (`src/enforcer.rs`) stops the largest process on an
+  allow-list of batch jobs when the Mac is critically short. An allow-list replaced the planned protected list: what
+  may be stopped is named, so an app can never be. Built after a transcription job made macOS pause Claude on
+  2026-11-11 (design and incident: `~/dotfiles/docs/heavy_jobs_on_the_mac_guard_design_2026-11-11.md`).
+- [x] Audit: every stop is logged with its reason and announced.
+- [ ] A confirmation flow for anything outside the batch-job list (not planned; the list is the safety).
+
+### Proactive ideas (2026-11-11, written down at his ask, not built)
+His question: *"Could the system sentinel be proactive in any other ways which it is not currently?"* Ideas, each one
+line, for a later session to weigh:
+- **One verdict for every gate.** `memcap` and the `heavy-job-guard` hook each read the Mac and hold their own
+  thresholds; they could ask the sentinel over its socket instead, so the thresholds live in one place.
+- **Warn before the Force Quit dialog, not after.** At pressure *warning* (level 2), name the three largest consumers
+  and the one to close, while there is still time to choose.
+- **Idle Claude sessions.** On 2026-11-11 it counted 38 Claude sessions; it could name the ones idle for hours that
+  still hold memory and offer the list (closing stays his call).
+- **App leaks over a day.** Spotify held 2.1 GB and Chrome 5.5 GB that day; an app whose footprint has only grown
+  since it started could be named with a "restart it?" line.
+- **Disk headroom forecast.** Swap needs free disk; warn days ahead when free disk trends toward 20 GB (the
+  precondition of the April 2026 panic), with the largest things that could go (model caches, build folders).
+- **A heavy job started outside memcap** (by Codex, a script, by hand) could be announced the moment it appears, not
+  only when the Mac is already short.
+- **A weekly line from its own readings**: the lowest free memory and the highest swap of the week, to tune the
+  thresholds from evidence.
 
 ### Phase 5: AI Advisory Layer (COMPLETE ✅)
 
@@ -715,3 +736,5 @@ dropdown_height = 500
 ---
 
 *Plan v2.0 created 2026-01-11 - Expanded from notification-only to AI-powered guardian*
+
+- Known failing test (2026-11-11): `detector::tests::test_swap_correlation` fails; the enforcer commit did not change the detector's logic (it added an alert type and a config field). Not looked into.

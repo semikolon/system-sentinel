@@ -15,7 +15,53 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default)]
     pub notification: NotificationConfig,
+    #[serde(default)]
+    pub enforcer: EnforcerConfig,
 }
+
+/// Layer 3 of the heavy-job protection: stop memory-heavy batch jobs when the Mac is critically short.
+/// ~/dotfiles/docs/heavy_jobs_on_the_mac_guard_design_2026-11-11.md
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct EnforcerConfig {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub interval_seconds: u64,
+    pub min_free_pct: u32,
+    pub min_disk_gb: u64,
+    pub max_swap_growth_gb: u64,
+    pub swap_window_seconds: u64,
+    pub swap_growth_free_pct: u32,
+    pub min_footprint_mb: u64,
+    pub log_every_seconds: u64,
+    pub kill_patterns: Vec<String>,
+    pub never_kill_patterns: Vec<String>,
+}
+
+impl Default for EnforcerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dry_run: false,
+            interval_seconds: 5,
+            min_free_pct: 10,
+            min_disk_gb: 10,
+            max_swap_growth_gb: 3,
+            swap_window_seconds: 120,
+            swap_growth_free_pct: 20,
+            min_footprint_mb: 1024,
+            log_every_seconds: 300,
+            kill_patterns: KILL.iter().map(|s| s.to_string()).collect(),
+            never_kill_patterns: vec!["http_server.py".to_string(), "system-sentinel".to_string()],
+        }
+    }
+}
+
+const KILL: [&str; 17] = [
+    "mlx_whisper", "whisper-cli", "whisperx", "faster-whisper", "insanely-fast-whisper", "llama-server",
+    "llama-cli", "llama-run", "mlx_lm", "pyannote", "diarize.py", "process_meeting.py",
+    "transcribe_archive.py", "whisper_transcribe.py", "ollama runner", "demucs", "f5-tts",
+];
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct GeneralConfig {
@@ -188,6 +234,7 @@ impl Default for Config {
             thresholds: ThresholdConfig::default(),
             detection: DetectionConfig::default(),
             notification: NotificationConfig::default(),
+            enforcer: EnforcerConfig::default(),
         }
     }
 }

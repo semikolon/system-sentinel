@@ -31,6 +31,8 @@ pub enum AnomalyType {
     Load,
     MemoryGrowthRate,
     ProcessWatchlist,
+    /// The enforcer stopped a memory-heavy batch job
+    HeavyJobStopped,
 }
 
 /// Result of anomaly detection
@@ -65,6 +67,7 @@ impl AnomalyDetector {
                 thresholds: config.thresholds.clone(),
                 detection: config.detection.clone(),
                 notification: config.notification.clone(),
+                enforcer: config.enforcer.clone(),
             },
             last_notification: HashMap::new(),
             breach_counters: HashMap::new(),
