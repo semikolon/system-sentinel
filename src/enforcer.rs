@@ -234,9 +234,11 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// Warn by phone, overlay and voice, from a thread of its own: under memory pressure these can take seconds
-    /// (2026-12-11: Hammerspoon timed out and terminal-notifier failed), and the loop must keep reading.
-    fn notify(&self, level: AlertLevel, title: &str, body: &str, narration: &str) {
+    /// Warn by overlay and voice on the Mac, and by phone only when `phone` is set: a job stopped at critical, or
+    /// critical with nothing it may stop (his ruling 2026-12-11: "pushes from the sentinel shouldnt primarily go to
+    /// my phone unless it's something very critical"). From a thread of its own: under memory pressure these can
+    /// take seconds (2026-12-11: Hammerspoon timed out and terminal-notifier failed), and the loop must keep reading.
+    fn notify(&self, level: AlertLevel, phone: bool, title: &str, body: &str, narration: &str) {
         let drill = self.drill.is_some();
         let title = if drill { format!("[drill] {}", title) } else { title.to_string() };
         let config = self.config.clone();
@@ -248,8 +250,12 @@ impl Ctx {
             _ => "default",
         };
         std::thread::spawn(move || {
+            if drill {
+                info!("Drill notice (not sent): {}: {}", title, body);
+                return;
+            }
             let ntfy = dirs::home_dir().unwrap_or_default().join(".local/bin/ntfy-send");
-            let ok = Command::new(&ntfy)
+            let ok = !phone || Command::new(&ntfy)
                 .args([config.enforcer.ntfy_topic.as_str(), "--title", &title, "--priority", priority, "--icon", "🧠", &body])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -258,9 +264,6 @@ impl Ctx {
                 .unwrap_or(false);
             if !ok {
                 error!("Enforcer: phone push failed ({})", title);
-            }
-            if drill {
-                return;
             }
             let anomaly = Anomaly {
                 anomaly_type: AnomalyType::HeavyJobStopped,
@@ -385,7 +388,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         let all = procs::list(uid);
         let map = procs::by_pid(&all);
         if drill.is_none() {
-            keep.check(&all, t, |app| ctx.notify(AlertLevel::Warning, "App restarted", &format!("{} had stopped; started it again", app), &format!("{} had stopped, so I started it again.", app)));
+            keep.check(&all, t, |app| ctx.notify(AlertLevel::Warning, false, "App restarted", &format!("{} had stopped; started it again", app), &format!("{} had stopped, so I started it again.", app)));
         }
         let kind_of = |p: &ProcInfo| -> Kind {
             if let Some(d) = drill {
@@ -421,7 +424,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 w.warned = true;
                 let what = if k == Kind::Job { format!("I pause it at {:.0} GB", ceiling) } else { "a session process; I stop it only if the Mac runs critically short".into() };
                 warn!("Enforcer: {} (pid {}) {:.1} GB, +{:.1} GB/min, {}", p.name(), p.pid, fp, rate, from);
-                ctx.notify(AlertLevel::Warning, "Memory: job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}; {}", p.name(), fp, rate, from, what), &format!("A job is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
+                ctx.notify(AlertLevel::Warning, false, "Memory: job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}; {}", p.name(), fp, rate, from, what), &format!("A job is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
             }
             if k == Kind::Job && fp >= ceiling && !p.stopped && !w.paused && !under_memcap(p.pid, &map) {
                 w.paused = true;
@@ -433,11 +436,11 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
                 error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
                 signal_all(&tree, libc::SIGSTOP);
-                ctx.notify(AlertLevel::Critical, "Memory: job paused", &format!("{} at {:.1} GB, {}. Resume: kill -CONT {}", p.name(), fp, from, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
+                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}. Resume: kill -CONT {}", p.name(), fp, from, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
                 flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop it (`kill {}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, p.pid, p.pid));
             } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
                 w.paused = true; // used here as "said once"
-                ctx.notify(AlertLevel::Warning, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
+                ctx.notify(AlertLevel::Warning, false, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
             }
         }
 
@@ -463,7 +466,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 let mut top: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid).collect();
                 top.sort_by(|a, b| b.footprint.cmp(&a.footprint));
                 let names: Vec<String> = top.iter().take(3).map(|p| format!("{} {:.1} GB", p.name(), p.footprint as f64 / GIB)).collect();
-                ctx.notify(AlertLevel::Critical, "Memory critical", &format!("{}. Largest: {}. Nothing I may stop; close something.", reason, names.join(", ")), "Memory is critical, and nothing I may stop is large. Please close something.");
+                ctx.notify(AlertLevel::Critical, true, "Memory critical", &format!("{}. Largest: {}. Nothing I may stop; close something.", reason, names.join(", ")), "Memory is critical, and nothing I may stop is large. Please close something.");
             }
             continue;
         };
@@ -478,7 +481,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         signal_all(&tree, libc::SIGTERM);
         signal_all(&tree, libc::SIGCONT); // a paused process gets its SIGTERM only once it runs again
         pending = Some((tree, Instant::now()));
-        ctx.notify(AlertLevel::Critical, "Memory: job stopped", &format!("{} ({}), {}: {}", target.name(), gb(target.footprint), from, reason), &format!("Memory critical. I stopped {} to protect the Mac.", target.name().replace('_', " ")));
+        ctx.notify(AlertLevel::Critical, true, "Memory: job stopped", &format!("{} ({}), {}: {}", target.name(), gb(target.footprint), from, reason), &format!("Memory critical. I stopped {} to protect the Mac.", target.name().replace('_', " ")));
         flag_session(&sid, &format!("system-sentinel stopped your {} (pid {}, {}) because the Mac was critically short of memory: {}. Do not rerun it as it was: make it stream its output instead of holding it all.", target.name(), target.pid, gb(target.footprint), reason));
     }
 }

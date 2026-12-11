@@ -22,7 +22,7 @@ command lines in logs or pushes) and sorts each of his into a kind: **protected*
 matched against path and arguments), **session process** (`claude`, `codex`) or **job** (everything else of his:
 whatever a session, a terminal or an agent started). Then:
 
-- a job past 3 GB and growing is announced once, by phone (ntfy), overlay and voice, naming the Claude session that
+- a job past 3 GB and growing is announced once, by overlay and voice on the Mac, naming the Claude session that
   started it (from `~/.claude/sessions/<pid>.json`);
 - a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
   not offer. The session that started it is told at its next turn (`/tmp/claude-verify-flag-<session>.txt`). A job
@@ -33,7 +33,8 @@ whatever a session, a terminal or an agent started). Then:
   of 4 GB or more only when no job qualifies; apps never. With nothing it may stop it says so, at most every 5 minutes,
   with the three largest holders.
 
-Pushes and overlays go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
+Only a job stopped at critical, or critical with nothing it may stop, also goes to his phone (ntfy); everything else
+stays on the Mac (his ruling 2026-12-11). Notices go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
 the apps in `keep_running` (Hammerspoon) when they vanish, at most three times in ten minutes. `system-sentinel
 --enforcer-selftest` lists his processes over 300 MB and the kind of each, without acting; `system-sentinel --drill
 <scope-pid> [seconds]` runs the real loop with a 1 GB ceiling on processes below one pid only, and stops what it
