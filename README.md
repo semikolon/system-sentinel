@@ -34,7 +34,9 @@ whatever a session, a terminal or an agent started). Then:
   with the three largest holders.
 
 Only a job stopped at critical, or critical with nothing it may stop, also goes to his phone (ntfy); everything else
-stays on the Mac (his ruling 2026-12-11). Notices go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
+stays on the Mac (his ruling 2026-12-11). A pause, a stop, or critical with nothing to stop also leaves
+`~/.local/state/system-sentinel/attention.json`, and the status pill (`~/.hammerspoon/status_pill.lua`) draws an amber ring
+around its dot until he clicks it, which shows the text and removes the file. Notices go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
 the apps in `keep_running` (Hammerspoon) when they vanish, at most three times in ten minutes. `system-sentinel
 --enforcer-selftest` lists his processes over 300 MB and the kind of each, without acting; `system-sentinel --drill
 <scope-pid> [seconds]` runs the real loop with a 1 GB ceiling on processes below one pid only, and stops what it
