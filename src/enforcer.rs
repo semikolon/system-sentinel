@@ -280,6 +280,19 @@ impl Ctx {
     }
 }
 
+/// Leave a notice that stays until he has seen it: the status pill draws an amber ring around its dot while this
+/// file exists, and a click on the pill shows the text and removes it (~/.hammerspoon/status_pill.lua).
+fn mark_attention(text: &str) {
+    let dir = dirs::home_dir().unwrap_or_default().join(".local/state/system-sentinel");
+    let _ = std::fs::create_dir_all(&dir);
+    let since = chrono::Local::now().format("%H:%M").to_string();
+    let v = serde_json::json!({ "since": since, "text": text });
+    let tmp = dir.join("attention.json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join("attention.json"));
+    }
+}
+
 /// Tell the session that started the job, at its next turn (the per-turn flags hook shows and removes the file).
 fn flag_session(sid: &str, text: &str) {
     if sid.is_empty() {
@@ -436,6 +449,9 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
                 error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
                 signal_all(&tree, libc::SIGSTOP);
+                if drill.is_none() {
+                    mark_attention(&format!("paused {} at {:.1} GB, {}. Resume: kill -CONT {}; stop: kill {}", p.name(), fp, from, p.pid, p.pid));
+                }
                 ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}. Resume: kill -CONT {}", p.name(), fp, from, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
                 flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop it (`kill {}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, p.pid, p.pid));
             } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
@@ -463,6 +479,9 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
             warn!("Enforcer: Mac critically short ({}) and nothing it may stop", reason);
             if last_silent_alert.map_or(true, |i| i.elapsed() >= Duration::from_secs(cfg.silent_alert_minutes * 60)) {
                 last_silent_alert = Some(Instant::now());
+                if drill.is_none() {
+                    mark_attention(&format!("memory critical ({}) and nothing it may stop", reason));
+                }
                 let mut top: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid).collect();
                 top.sort_by(|a, b| b.footprint.cmp(&a.footprint));
                 let names: Vec<String> = top.iter().take(3).map(|p| format!("{} {:.1} GB", p.name(), p.footprint as f64 / GIB)).collect();
@@ -481,6 +500,9 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         signal_all(&tree, libc::SIGTERM);
         signal_all(&tree, libc::SIGCONT); // a paused process gets its SIGTERM only once it runs again
         pending = Some((tree, Instant::now()));
+        if drill.is_none() {
+            mark_attention(&format!("stopped {} ({}), {}: {}", target.name(), gb(target.footprint), from, reason));
+        }
         ctx.notify(AlertLevel::Critical, true, "Memory: job stopped", &format!("{} ({}), {}: {}", target.name(), gb(target.footprint), from, reason), &format!("Memory critical. I stopped {} to protect the Mac.", target.name().replace('_', " ")));
         flag_session(&sid, &format!("system-sentinel stopped your {} (pid {}, {}) because the Mac was critically short of memory: {}. Do not rerun it as it was: make it stream its output instead of holding it all.", target.name(), target.pid, gb(target.footprint), reason));
     }
