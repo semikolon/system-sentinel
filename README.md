@@ -14,15 +14,30 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
     - **Idle Suppression**: Detects user idle via macOS HIDIdleTime; suppresses narrations when user is away. Fresh alert fires naturally on return if conditions still warrant it.
 - **Auto-Discovery**: Automatically groups and tracks memory for process families (Ghostty, Electron, etc.).
 
-## Enforcer: stops runaway batch jobs (since 2026-11-11)
+## Enforcer: warns about, pauses and stops runaway jobs (since 2026-11-11; any job since 2026-12-11)
 
-Watches every 5 seconds and, when the Mac is critically short (kernel memory pressure critical twice in a row, memory
-under 10 % free twice, disk under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under
-20 % free), stops the largest process on a batch-job list (transcription, speaker separation, local models) that holds
-at least 1 GB: SIGTERM, then SIGKILL after five seconds, with a notification and a spoken line. Apps are never on the
-list. It logs a reading every five minutes so the thresholds can be tuned from real days. `system-sentinel
---enforcer-selftest` prints what it sees and what it would stop, without stopping anything. Settings: `[enforcer]` in
-the config file (`enabled`, `dry_run`, thresholds, `kill_patterns`, `never_kill_patterns`).
+Every 5 seconds it reads every process in-process (libproc: parent, owner, executable path, footprint; never full
+command lines in logs or pushes) and sorts each of his into a kind: **protected** (programs under `/Applications`,
+`~/Applications`, `/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`, `/Library/Apple`; other users'; `never_kill_patterns`,
+matched against path and arguments), **session process** (`claude`, `codex`) or **job** (everything else of his:
+whatever a session, a terminal or an agent started). Then:
+
+- a job past 3 GB and growing is announced once, by phone (ntfy), overlay and voice, naming the Claude session that
+  started it (from `~/.claude/sessions/<pid>.json`);
+- a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
+  not offer. The session that started it is told at its next turn (`/tmp/claude-verify-flag-<session>.txt`). A job
+  under `memcap` keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
+- when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
+  under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
+  1 GB or more is stopped (SIGTERM and SIGCONT, then SIGKILL after five seconds, with its children); a session process
+  of 4 GB or more only when no job qualifies; apps never. With nothing it may stop it says so, at most every 5 minutes,
+  with the three largest holders.
+
+Pushes and overlays go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
+the apps in `keep_running` (Hammerspoon) when they vanish, at most three times in ten minutes. `system-sentinel
+--enforcer-selftest` lists his processes over 300 MB and the kind of each, without acting; `system-sentinel --drill
+<scope-pid> [seconds]` runs the real loop with a 1 GB ceiling on processes below one pid only, and stops what it
+paused. Why it changed: `~/dotfiles/docs/INCIDENT_REPORT_MAC_MINI_KERNEL_PANIC_2026_12_11.md`.
 
 It is one of three layers against a memory-heavy job taking the Mac down; the other two are `memcap` (runs a job under
 a budget) and the `heavy-job-guard` hook in Claude Code. Why this Mac needs them: macOS has no per-process memory limit

@@ -6,6 +6,8 @@
 mod config;
 mod detector;
 mod enforcer;
+mod keepalive;
+mod procs;
 mod idle;
 mod metrics;
 mod narration;
@@ -41,11 +43,30 @@ async fn main() -> Result<()> {
 
     // Load configuration
     let config = Config::load()?;
-    if std::env::args().any(|a| a == "--enforcer-selftest") {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().any(|a| a == "--enforcer-selftest") {
         enforcer::selftest(&config);
         return Ok(());
     }
-    tokio::spawn(enforcer::run_loop(config.clone()));
+    // system-sentinel --allow <pid> <GB>: raise one job's ceiling, on Fredrik's word.
+    if let Some(i) = argv.iter().position(|a| a == "--allow") {
+        let pid: i32 = argv.get(i + 1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("--allow <pid> <GB>"))?;
+        let gb: f64 = argv.get(i + 2).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("--allow <pid> <GB>"))?;
+        enforcer::allow(pid, gb)?;
+        println!("pid {} may now hold {} GB before it is paused", pid, gb);
+        return Ok(());
+    }
+    // system-sentinel --drill <scope-pid> [seconds]: the enforcer for real, with a 1 GB ceiling, acting only on
+    // processes below <scope-pid>; a paused job is then stopped, to exercise both paths.
+    if let Some(i) = argv.iter().position(|a| a == "--drill") {
+        let scope: i32 = argv.get(i + 1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("--drill <scope-pid> [seconds]"))?;
+        let max_seconds: u64 = argv.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(120);
+        let mut c = config.clone();
+        c.enforcer.interval_seconds = 2;
+        enforcer::run_loop(c, Some(enforcer::Drill { scope, max_seconds })).await;
+        return Ok(());
+    }
+    tokio::spawn(enforcer::run_loop(config.clone(), None));
     info!("Configuration loaded: check interval = {}s", config.general.check_interval_seconds);
 
     // Initialize components

@@ -34,8 +34,22 @@ pub struct EnforcerConfig {
     pub swap_growth_free_pct: u32,
     pub min_footprint_mb: u64,
     pub log_every_seconds: u64,
+    /// No longer decides what may be stopped (2026-12-11: any job of his may be); kept so old configs parse.
     pub kill_patterns: Vec<String>,
+    /// Executable names or paths (substring) never stopped, beside the apps and system the code protects.
     pub never_kill_patterns: Vec<String>,
+    /// A job past this footprint, and growing, is warned about once.
+    pub warn_gb: f64,
+    /// A job past this footprint is paused (SIGSTOP), whatever the Mac's state: the per-process limit macOS lacks.
+    pub ceiling_gb: f64,
+    /// At critical, with no job of 1 GB or more, a Claude Code or Codex session process this large is stopped.
+    pub session_root_last_resort_gb: f64,
+    /// Critical with nothing it may stop: say so at most this often.
+    pub silent_alert_minutes: u64,
+    /// ntfy topic for phone pushes (sent with ~/.local/bin/ntfy-send).
+    pub ntfy_topic: String,
+    /// Apps relaunched (open -g -a) when they vanish, e.g. after a crash; at most three times in ten minutes.
+    pub keep_running: Vec<String>,
 }
 
 impl Default for EnforcerConfig {
@@ -53,6 +67,12 @@ impl Default for EnforcerConfig {
             log_every_seconds: 300,
             kill_patterns: KILL.iter().map(|s| s.to_string()).collect(),
             never_kill_patterns: vec!["http_server.py".to_string(), "system-sentinel".to_string()],
+            warn_gb: 3.0,
+            ceiling_gb: 6.0,
+            session_root_last_resort_gb: 4.0,
+            silent_alert_minutes: 5,
+            ntfy_topic: "fleet".to_string(),
+            keep_running: vec!["Hammerspoon".to_string()],
         }
     }
 }

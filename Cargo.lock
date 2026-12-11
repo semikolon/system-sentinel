@@ -570,6 +570,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs",
+ "libc",
  "serde",
  "serde_json",
  "sysinfo",

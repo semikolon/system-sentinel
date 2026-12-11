@@ -1,4 +1,5 @@
-//! Enforcer: stops memory-heavy batch jobs before the Mac runs out of memory.
+//! Enforcer: warns about, pauses and stops runaway jobs before the Mac runs out of memory (see "who may be
+//! stopped" below; until 2026-12-11 it acted only on a list of named batch jobs).
 //!
 //! Layer 3 of the heavy-job protection (~/dotfiles/docs/heavy_jobs_on_the_mac_guard_design_2026-11-11.md).
 //! On 2026-11-11 a transcription job (mlx_whisper over a two-hour file, about 10 GB) made macOS pause Claude;
@@ -61,42 +62,7 @@ pub fn decide(recent: &[Sample], cfg: &EnforcerConfig) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Proc {
-    pub pid: i32,
-    pub command: String,
-    pub footprint: u64,
-}
-
-/// Batch jobs that may be stopped, largest first.
-pub fn candidates(procs: &[Proc], cfg: &EnforcerConfig) -> Vec<Proc> {
-    let mut v: Vec<Proc> = procs
-        .iter()
-        .filter(|p| cfg.kill_patterns.iter().any(|k| p.command.contains(k.as_str())))
-        .filter(|p| !cfg.never_kill_patterns.iter().any(|k| p.command.contains(k.as_str())))
-        .filter(|p| p.footprint >= cfg.min_footprint_mb * 1024 * 1024)
-        .cloned()
-        .collect();
-    v.sort_by(|a, b| b.footprint.cmp(&a.footprint));
-    v
-}
-
 // --- reading the Mac ---------------------------------------------------------------------------
-
-extern "C" {
-    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u8) -> i32;
-}
-
-/// Physical footprint (what Activity Monitor shows as Memory), counting GPU buffers on Apple Silicon.
-pub fn footprint(pid: i32) -> u64 {
-    let mut buf = [0u8; 512];
-    // RUSAGE_INFO_V2 = 2; ri_phys_footprint sits at byte 72 (16-byte uuid + seven u64 fields before it)
-    let rc = unsafe { proc_pid_rusage(pid, 2, buf.as_mut_ptr()) };
-    if rc != 0 {
-        return 0;
-    }
-    u64::from_le_bytes(buf[72..80].try_into().unwrap())
-}
 
 fn run(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
@@ -146,68 +112,255 @@ pub fn sample(t: u64) -> Sample {
     }
 }
 
-pub fn processes() -> Vec<Proc> {
-    run("/bin/ps", &["-A", "-o", "pid=,command="])
-        .lines()
-        .filter_map(|l| {
-            let l = l.trim_start();
-            let (pid, cmd) = l.split_once(' ')?;
-            let pid: i32 = pid.parse().ok()?;
-            Some(Proc { pid, command: cmd.trim().to_string(), footprint: 0 })
-        })
-        .collect()
+// --- who may be stopped (2026-12-11) ------------------------------------------------------------
+//
+// Until 2026-12-11 only processes matching a list of named batch jobs could be stopped. That evening a search
+// script from a Claude session (Python and rg, 22 GB together) filled memory and disk and the kernel panicked;
+// the enforcer saw it nine minutes ahead and logged "no batch job to stop" 71 times. Now the kind decides:
+// apps he uses and the system are never touched, Claude Code and Codex session processes only as a last resort,
+// and everything else of his (anything a session, a terminal or an agent started) is a job.
+// ~/dotfiles/docs/INCIDENT_REPORT_MAC_MINI_KERNEL_PANIC_2026_12_11.md
+
+use crate::procs::{self, ProcInfo};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Protected,
+    SessionRoot,
+    Job,
 }
 
-fn alive(pid: i32) -> bool {
-    Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false)
+/// Folders whose programs are apps he uses or the system: never stopped.
+pub fn protected_roots(home: &str) -> Vec<String> {
+    let mut v: Vec<String> = ["/Applications/", "/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    v.push(format!("{}/Applications/", home));
+    v
+}
+
+pub fn classify(p: &ProcInfo, uid: u32, self_pid: i32, roots: &[String], never: &[String], args: Option<&str>) -> Kind {
+    if p.pid <= 1 || p.uid != uid || p.pid == self_pid || p.path.is_empty() {
+        return Kind::Protected;
+    }
+    if roots.iter().any(|r| p.path.starts_with(r.as_str())) {
+        return Kind::Protected;
+    }
+    if never.iter().any(|k| p.path.contains(k.as_str()) || args.map_or(false, |a| a.contains(k.as_str()))) {
+        return Kind::Protected;
+    }
+    match p.name() {
+        "claude" | "codex" => Kind::SessionRoot,
+        _ => Kind::Job,
+    }
+}
+
+/// The Claude Code session a process belongs to: (session title, project folder name, session id).
+pub fn owning_session(pid: i32, map: &HashMap<i32, &ProcInfo>, sessions_dir: &std::path::Path) -> Option<(String, String, String)> {
+    for a in procs::ancestry(pid, map) {
+        let Some(p) = map.get(&a) else { continue };
+        if p.name() != "claude" {
+            continue;
+        }
+        let raw = std::fs::read_to_string(sessions_dir.join(format!("{}.json", a))).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let title = v.get("name").and_then(|x| x.as_str()).unwrap_or("untitled").to_string();
+        let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("");
+        let project = cwd.rsplit('/').next().unwrap_or("").to_string();
+        let sid = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        return Some((title, project, sid));
+    }
+    None
+}
+
+fn under_memcap(pid: i32, map: &HashMap<i32, &ProcInfo>) -> bool {
+    procs::ancestry(pid, map).iter().skip(1).any(|a| map.get(a).map_or(false, |p| p.name() == "memcap"))
+}
+
+/// Footprint growth in bytes per minute over the samples kept (the last minute).
+pub fn growth_per_min(samples: &VecDeque<(u64, u64)>) -> f64 {
+    let (Some(first), Some(last)) = (samples.front(), samples.back()) else { return 0.0 };
+    if last.0 <= first.0 {
+        return 0.0;
+    }
+    (last.1 as f64 - first.1 as f64) / (last.0 - first.0) as f64 * 60.0
+}
+
+#[derive(Default)]
+struct Watch {
+    samples: VecDeque<(u64, u64)>,
+    warned: bool,
+    paused: bool,
+}
+
+/// Per-job ceilings he raised on his word: ~/.local/state/system-sentinel/allow.json, {"<pid>": <GB>}.
+fn allowances() -> HashMap<i32, f64> {
+    let p = dirs::home_dir().unwrap_or_default().join(".local/state/system-sentinel/allow.json");
+    let Ok(raw) = std::fs::read_to_string(p) else { return HashMap::new() };
+    let Ok(v) = serde_json::from_str::<HashMap<String, f64>>(&raw) else { return HashMap::new() };
+    v.into_iter().filter_map(|(k, g)| k.parse().ok().map(|p| (p, g))).collect()
+}
+
+pub fn allow(pid: i32, gb: f64) -> anyhow::Result<()> {
+    let dir = dirs::home_dir().unwrap_or_default().join(".local/state/system-sentinel");
+    std::fs::create_dir_all(&dir)?;
+    let mut m: HashMap<String, f64> = allowances().into_iter().map(|(p, g)| (p.to_string(), g)).collect();
+    m.retain(|k, _| k.parse::<i32>().map_or(false, |p| unsafe { libc::kill(p, 0) } == 0));
+    m.insert(pid.to_string(), gb);
+    std::fs::write(dir.join("allow.json"), serde_json::to_string_pretty(&m)?)?;
+    Ok(())
+}
+
+fn signal_all(pids: &[i32], sig: i32) {
+    for &p in pids {
+        unsafe { libc::kill(p, sig) };
+    }
+}
+
+/// Settings for a drill: only processes below `scope` count as jobs, pushes say "[drill]", and a paused job is
+/// stopped on the next reading, to exercise the kill path too.
+#[derive(Clone, Copy)]
+pub struct Drill {
+    pub scope: i32,
+    pub max_seconds: u64,
+}
+
+struct Ctx {
+    config: Arc<Config>,
+    drill: Option<Drill>,
+}
+
+impl Ctx {
+    /// Warn by phone, overlay and voice, from a thread of its own: under memory pressure these can take seconds
+    /// (2026-12-11: Hammerspoon timed out and terminal-notifier failed), and the loop must keep reading.
+    fn notify(&self, level: AlertLevel, title: &str, body: &str, narration: &str) {
+        let drill = self.drill.is_some();
+        let title = if drill { format!("[drill] {}", title) } else { title.to_string() };
+        let config = self.config.clone();
+        let body = body.to_string();
+        let narration = narration.to_string();
+        let priority = match (drill, level) {
+            (true, _) => "low",
+            (false, AlertLevel::Critical) => "high",
+            _ => "default",
+        };
+        std::thread::spawn(move || {
+            let ntfy = dirs::home_dir().unwrap_or_default().join(".local/bin/ntfy-send");
+            let ok = Command::new(&ntfy)
+                .args([config.enforcer.ntfy_topic.as_str(), "--title", &title, "--priority", priority, "--icon", "🧠", &body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                error!("Enforcer: phone push failed ({})", title);
+            }
+            if drill {
+                return;
+            }
+            let anomaly = Anomaly {
+                anomaly_type: AnomalyType::HeavyJobStopped,
+                level,
+                message: format!("{}: {}", title, body),
+                details: vec![],
+                narration_message: narration,
+                sound_hint: None,
+            };
+            if let Err(e) = Notifier::new(&config).send(&anomaly) {
+                error!("Enforcer notification failed: {}", e);
+            }
+        });
+    }
+}
+
+/// Tell the session that started the job, at its next turn (the per-turn flags hook shows and removes the file).
+fn flag_session(sid: &str, text: &str) {
+    if sid.is_empty() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("/tmp/claude-verify-flag-{}.txt", sid)) {
+        let _ = writeln!(f, "{}", text);
+    }
+}
+
+fn describe(p: &ProcInfo, map: &HashMap<i32, &ProcInfo>, sessions: &std::path::Path) -> (String, String) {
+    match owning_session(p.pid, map, sessions) {
+        Some((title, project, sid)) => (format!("from session \"{}\" ({})", title, project), sid),
+        None => (String::from("not from a Claude session"), String::new()),
+    }
+}
+
+/// Print what the enforcer sees right now, without stopping anything.
+pub fn selftest(config: &Config) {
+    let cfg = &config.enforcer;
+    let s = sample(0);
+    println!("pressure level {} · memory {}% free · swap used {} · disk {} free", s.level, s.free_pct, gb(s.swap_used), gb(s.disk_free));
+    println!("would act now: {:?}", decide(&[s, s], cfg));
+    let uid = unsafe { libc::getuid() };
+    let home = dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned();
+    let roots = protected_roots(&home);
+    let all = procs::list(uid);
+    let map = procs::by_pid(&all);
+    let sessions = dirs::home_dir().unwrap_or_default().join(".claude/sessions");
+    let mut big: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid && p.footprint >= 300 << 20).collect();
+    big.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+    println!("his processes over 300 MB, and what the enforcer may do to each:");
+    for p in big {
+        let args = procs::args(p.pid);
+        let k = classify(p, uid, std::process::id() as i32, &roots, &cfg.never_kill_patterns, args.as_deref());
+        let (from, _) = describe(p, &map, &sessions);
+        println!("  {:>6} {:>8} {:?} {} {}", p.pid, gb(p.footprint), k, p.name(), if k == Kind::Protected { String::new() } else { from });
+    }
 }
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / GB as f64)
 }
 
-/// Print what the enforcer sees right now, and what it would stop, without stopping anything.
-pub fn selftest(config: &Config) {
-    let cfg = &config.enforcer;
-    let s = sample(0);
-    println!(
-        "pressure level {} · memory {}% free · swap used {} · disk {} free",
-        s.level, s.free_pct, gb(s.swap_used), gb(s.disk_free)
-    );
-    println!("would act now: {:?}", decide(&[s, s], cfg));
-    let mut procs = processes();
-    for p in procs.iter_mut() {
-        if cfg.kill_patterns.iter().any(|k| p.command.contains(k.as_str())) {
-            p.footprint = footprint(p.pid);
-        }
-    }
-    let c = candidates(&procs, cfg);
-    println!("batch jobs it could stop ({}):", c.len());
-    for p in c {
-        println!("  {} {} {}", p.pid, gb(p.footprint), &p.command[..p.command.len().min(100)]);
-    }
-}
+const GIB: f64 = GB as f64;
 
-pub async fn run_loop(config: Config) {
+pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let cfg = config.enforcer.clone();
     if !cfg.enabled {
         info!("Enforcer disabled in config");
         return;
     }
-    let notifier = Notifier::new(&config);
+    let ctx = Ctx { config: Arc::new(config), drill };
+    let uid = unsafe { libc::getuid() };
+    let self_pid = std::process::id() as i32;
+    let home = dirs::home_dir().unwrap_or_default();
+    let roots = protected_roots(&home.to_string_lossy());
+    let sessions = home.join(".claude/sessions");
     let start = Instant::now();
     let mut recent: VecDeque<Sample> = VecDeque::new();
-    let mut pending: Option<(i32, Instant)> = None;
+    let mut watches: HashMap<i32, Watch> = HashMap::new();
+    let mut pending: Option<(Vec<i32>, Instant)> = None;
+    let mut last_silent_alert: Option<Instant> = None;
     let mut last_log = Instant::now() - Duration::from_secs(cfg.log_every_seconds);
+    let mut keep = crate::keepalive::KeepAlive::new(cfg.keep_running.clone());
+    let (warn_gb, ceiling_gb) = if drill.is_some() { (0.5, 1.0) } else { (cfg.warn_gb, cfg.ceiling_gb) };
     info!(
-        "Enforcer armed: every {}s, stops batch jobs over {} MB when memory <{}% free twice, pressure critical twice, disk <{} GB, or swap grows >{} GB in {}s{}",
-        cfg.interval_seconds, cfg.min_footprint_mb, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
-        cfg.swap_window_seconds, if cfg.dry_run { " (dry run)" } else { "" }
+        "Enforcer armed: every {}s; warns about a job past {:.1} GB and growing, pauses one past {:.1} GB; at critical (memory <{}% free twice, pressure critical twice, disk <{} GB, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
+        cfg.interval_seconds, warn_gb, ceiling_gb, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
+        cfg.swap_window_seconds, if cfg.dry_run { " (dry run)" } else { "" }, if drill.is_some() { " (DRILL)" } else { "" }
     );
     let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_seconds));
     loop {
         tick.tick().await;
-        let s = sample(start.elapsed().as_secs());
+        let t = start.elapsed().as_secs();
+        if let Some(d) = drill {
+            if t > d.max_seconds || unsafe { libc::kill(d.scope, 0) } != 0 {
+                info!("Drill over after {} s", t);
+                std::thread::sleep(Duration::from_secs(3)); // let the last push leave
+                return;
+            }
+        }
+        let s = sample(t);
         recent.push_back(s);
         while recent.len() > 2 && s.t.saturating_sub(recent.front().unwrap().t) > cfg.swap_window_seconds {
             recent.pop_front();
@@ -217,48 +370,116 @@ pub async fn run_loop(config: Config) {
             last_log = Instant::now();
         }
         // A job asked to stop five seconds ago that is still running gets SIGKILL.
-        if let Some((pid, when)) = pending {
-            if alive(pid) {
+        if let Some((pids, when)) = &pending {
+            if pids.iter().any(|&p| unsafe { libc::kill(p, 0) } == 0) {
                 if when.elapsed() >= Duration::from_secs(5) {
-                    warn!("Enforcer: pid {} ignored SIGTERM, sending SIGKILL", pid);
-                    let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+                    warn!("Enforcer: {:?} ignored SIGTERM, sending SIGKILL", pids);
+                    signal_all(pids, libc::SIGKILL);
                     pending = None;
                 }
                 continue;
             }
             pending = None;
         }
-        let Some(reason) = decide(recent.make_contiguous(), &cfg) else { continue };
-        let mut procs = processes();
-        for p in procs.iter_mut() {
-            if cfg.kill_patterns.iter().any(|k| p.command.contains(k.as_str())) {
-                p.footprint = footprint(p.pid);
+
+        let all = procs::list(uid);
+        let map = procs::by_pid(&all);
+        if drill.is_none() {
+            keep.check(&all, t, |app| ctx.notify(AlertLevel::Warning, "App restarted", &format!("{} had stopped; started it again", app), &format!("{} had stopped, so I started it again.", app)));
+        }
+        let kind_of = |p: &ProcInfo| -> Kind {
+            if let Some(d) = drill {
+                let chain = procs::ancestry(p.pid, &map);
+                return if p.pid != d.scope && chain.contains(&d.scope) && p.uid == uid { Kind::Job } else { Kind::Protected };
+            }
+            let args = if p.footprint >= 512 << 20 && p.uid == uid { procs::args(p.pid) } else { None };
+            classify(p, uid, self_pid, &roots, &cfg.never_kill_patterns, args.as_deref())
+        };
+        let mut kinds: HashMap<i32, Kind> = HashMap::new();
+        for p in all.iter().filter(|p| p.uid == uid && p.footprint >= 256 << 20) {
+            kinds.insert(p.pid, kind_of(p));
+        }
+        watches.retain(|pid, _| map.contains_key(pid));
+        let allow = allowances();
+
+        for p in all.iter() {
+            let Some(&k) = kinds.get(&p.pid) else { continue };
+            if k == Kind::Protected {
+                continue;
+            }
+            let w = watches.entry(p.pid).or_default();
+            w.samples.push_back((t, p.footprint));
+            while w.samples.len() > 2 && t.saturating_sub(w.samples.front().unwrap().0) > 60 {
+                w.samples.pop_front();
+            }
+            let fp = p.footprint as f64 / GIB;
+            let rate = growth_per_min(&w.samples) / GIB;
+            let ceiling = allow.get(&p.pid).copied().unwrap_or(ceiling_gb);
+            let (from, sid) = describe(p, &map, &sessions);
+
+            if fp >= warn_gb && rate > 0.2 && !w.warned {
+                w.warned = true;
+                let what = if k == Kind::Job { format!("I pause it at {:.0} GB", ceiling) } else { "a session process; I stop it only if the Mac runs critically short".into() };
+                warn!("Enforcer: {} (pid {}) {:.1} GB, +{:.1} GB/min, {}", p.name(), p.pid, fp, rate, from);
+                ctx.notify(AlertLevel::Warning, "Memory: job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}; {}", p.name(), fp, rate, from, what), &format!("A job is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
+            }
+            if k == Kind::Job && fp >= ceiling && !p.stopped && !w.paused && !under_memcap(p.pid, &map) {
+                w.paused = true;
+                let tree = procs::subtree(p.pid, &all);
+                let msg = format!("Paused {} (pid {}) at {:.1} GB, {}", p.name(), p.pid, fp, from);
+                if cfg.dry_run {
+                    warn!("Enforcer (dry run) would have: {}", msg);
+                    continue;
+                }
+                error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
+                signal_all(&tree, libc::SIGSTOP);
+                ctx.notify(AlertLevel::Critical, "Memory: job paused", &format!("{} at {:.1} GB, {}. Resume: kill -CONT {}", p.name(), fp, from, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
+                flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop it (`kill {}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, p.pid, p.pid));
+            } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
+                w.paused = true; // used here as "said once"
+                ctx.notify(AlertLevel::Warning, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
             }
         }
-        let Some(target) = candidates(&procs, &cfg).into_iter().next() else {
-            warn!("Enforcer: Mac critically short ({}) but no batch job to stop", reason);
+
+        // In a drill, a paused job goes on to the kill path at once.
+        let drill_kill = drill.is_some() && all.iter().any(|p| p.stopped && kinds.get(&p.pid) == Some(&Kind::Job));
+        let reason = if drill_kill { Some("drill: exercising the stop".to_string()) } else { decide(recent.make_contiguous(), &cfg) };
+        let Some(reason) = reason else { continue };
+
+        let mut jobs: Vec<&ProcInfo> = all.iter().filter(|p| kinds.get(&p.pid) == Some(&Kind::Job) && p.footprint >= cfg.min_footprint_mb << 20).collect();
+        if drill_kill {
+            jobs.retain(|p| p.stopped);
+        }
+        jobs.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+        let target = jobs.first().copied().or_else(|| {
+            let mut roots: Vec<&ProcInfo> = all.iter().filter(|p| kinds.get(&p.pid) == Some(&Kind::SessionRoot) && p.footprint as f64 / GIB >= cfg.session_root_last_resort_gb).collect();
+            roots.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+            roots.first().copied()
+        });
+        let Some(target) = target else {
+            warn!("Enforcer: Mac critically short ({}) and nothing it may stop", reason);
+            if last_silent_alert.map_or(true, |i| i.elapsed() >= Duration::from_secs(cfg.silent_alert_minutes * 60)) {
+                last_silent_alert = Some(Instant::now());
+                let mut top: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid).collect();
+                top.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+                let names: Vec<String> = top.iter().take(3).map(|p| format!("{} {:.1} GB", p.name(), p.footprint as f64 / GIB)).collect();
+                ctx.notify(AlertLevel::Critical, "Memory critical", &format!("{}. Largest: {}. Nothing I may stop; close something.", reason, names.join(", ")), "Memory is critical, and nothing I may stop is large. Please close something.");
+            }
             continue;
         };
-        let short = target.command.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
-        let msg = format!("Stopped {} (pid {}, {}): {}", short, target.pid, gb(target.footprint), reason);
+        let tree = procs::subtree(target.pid, &all);
+        let (from, sid) = describe(target, &map, &sessions);
+        let msg = format!("Stopped {} (pid {}, {}), {}: {}", target.name(), target.pid, gb(target.footprint), from, reason);
         if cfg.dry_run {
             warn!("Enforcer (dry run) would have: {}", msg);
             continue;
         }
-        error!("Enforcer: {}", msg);
-        let _ = Command::new("/bin/kill").args(["-TERM", &target.pid.to_string()]).status();
-        pending = Some((target.pid, Instant::now()));
-        let anomaly = Anomaly {
-            anomaly_type: AnomalyType::HeavyJobStopped,
-            level: AlertLevel::Critical,
-            message: msg.clone(),
-            details: vec![target.command.chars().take(200).collect()],
-            narration_message: format!("Memory critical. I stopped {} to protect the Mac.", short.replace('_', " ")),
-            sound_hint: None,
-        };
-        if let Err(e) = notifier.send(&anomaly) {
-            error!("Enforcer notification failed: {}", e);
-        }
+        error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
+        signal_all(&tree, libc::SIGTERM);
+        signal_all(&tree, libc::SIGCONT); // a paused process gets its SIGTERM only once it runs again
+        pending = Some((tree, Instant::now()));
+        ctx.notify(AlertLevel::Critical, "Memory: job stopped", &format!("{} ({}), {}: {}", target.name(), gb(target.footprint), from, reason), &format!("Memory critical. I stopped {} to protect the Mac.", target.name().replace('_', " ")));
+        flag_session(&sid, &format!("system-sentinel stopped your {} (pid {}, {}) because the Mac was critically short of memory: {}. Do not rerun it as it was: make it stream its output instead of holding it all.", target.name(), target.pid, gb(target.footprint), reason));
     }
 }
 
@@ -306,20 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_batch_jobs_only_and_largest_first() {
-        let mb = 1024 * 1024;
-        let procs = vec![
-            Proc { pid: 1, command: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(), footprint: 5500 * mb },
-            Proc { pid: 2, command: "/opt/homebrew/.../Python /Users/x/.local/bin/mlx_whisper long.mp3".into(), footprint: 10_000 * mb },
-            Proc { pid: 3, command: "/Users/x/Projects/swhisper-work/.venv/bin/python3 scripts/http_server.py --port 7895".into(), footprint: 1200 * mb },
-            Proc { pid: 4, command: "/usr/local/bin/llama-server -m model.gguf".into(), footprint: 3000 * mb },
-            Proc { pid: 5, command: "python scripts/diarize.py a.wav out.json".into(), footprint: 300 * mb },
-        ];
-        let c: Vec<i32> = candidates(&procs, &cfg()).iter().map(|p| p.pid).collect();
-        assert_eq!(c, vec![2, 4]);
-    }
-
-    #[test]
     fn parsers_read_real_output() {
         assert_eq!(parse_free_pct("System-wide memory free percentage: 63%\n"), Some(63));
         assert_eq!(parse_swap_used("total = 8192.00M  used = 7336.38M  free = 855.62M  (encrypted)"), Some((7336.38 * 1048576.0) as u64));
@@ -327,8 +534,92 @@ mod tests {
         assert_eq!(parse_df_avail(df), Some(29884416 * 1024));
     }
 
+    // The readings of 2026-12-11 (sentinel log, local time): 20:59:28 and 21:04:38.
     #[test]
-    fn footprint_of_self_is_nonzero() {
-        assert!(footprint(std::process::id() as i32) > 0);
+    fn incident_readings_trip_the_enforcer() {
+        let before = s(0, 2, 34, 9.3, 15.7);
+        let during = s(310, 4, 14, 20.9, 3.7);
+        assert_eq!(decide(&[before], &cfg()), None);
+        assert!(decide(&[before, during], &cfg()).unwrap().contains("disk"));
     }
+
+    fn p(pid: i32, ppid: i32, path: &str, gb: f64) -> ProcInfo {
+        ProcInfo { pid, ppid, uid: 501, path: path.into(), footprint: (gb * GB as f64) as u64, stopped: false }
+    }
+
+    // Paths copied from this Mac on 2026-12-11 (ps -o comm, the Claude Code session of this evening, and the
+    // culprit's interpreter as `readlink -f` gave it).
+    fn tree() -> Vec<ProcInfo> {
+        vec![
+            p(7767, 1, "/Applications/Claude.app/Contents/MacOS/Claude", 0.6),
+            p(98918, 7767, "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)", 2.7),
+            p(12371, 7767, "/Applications/Claude.app/Contents/Helpers/disclaimer", 0.01),
+            p(12372, 12371, "/Users/fredrikbranstrom/Library/Application Support/Claude/claude-code-fixed/b/claude.app/Contents/MacOS/claude", 0.4),
+            p(20000, 12372, "/bin/zsh", 0.01),
+            p(21312, 20000, "/opt/homebrew/Cellar/python@3.14/3.14.5/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python", 19.6),
+            p(21313, 21312, "/opt/homebrew/bin/rg", 2.8),
+            p(47577, 1, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", 0.4),
+            p(47784, 47577, "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)", 1.3),
+            p(36671, 1, "/Users/fredrikbranstrom/.claude/hooks/.venv/bin/python3.12", 1.1),
+            ProcInfo { pid: 411, ppid: 1, uid: 88, path: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer".into(), footprint: 0, stopped: false },
+        ]
+    }
+
+    fn kind(procs: &[ProcInfo], pid: i32) -> Kind {
+        let roots = protected_roots("/Users/fredrikbranstrom");
+        let never = vec!["http_server.py".to_string(), "system-sentinel".to_string()];
+        classify(procs.iter().find(|x| x.pid == pid).unwrap(), 501, 1, &roots, &never, None)
+    }
+
+    #[test]
+    fn the_culprit_is_a_job_and_apps_are_not() {
+        let t = tree();
+        assert_eq!(kind(&t, 21312), Kind::Job); // Python.app, but outside the app folders
+        assert_eq!(kind(&t, 21313), Kind::Job);
+        assert_eq!(kind(&t, 36671), Kind::Job); // a daemon of his: launchd restarts it
+        assert_eq!(kind(&t, 12372), Kind::SessionRoot);
+        for pid in [7767, 98918, 12371, 47577, 47784, 411] {
+            assert_eq!(kind(&t, pid), Kind::Protected, "pid {}", pid);
+        }
+    }
+
+    #[test]
+    fn never_kill_matches_arguments_too() {
+        let t = tree();
+        let roots = protected_roots("/Users/fredrikbranstrom");
+        let never = vec!["http_server.py".to_string()];
+        let k = classify(&t[9], 501, 1, &roots, &never, Some("python3 scripts/http_server.py --port 7895"));
+        assert_eq!(k, Kind::Protected);
+    }
+
+    #[test]
+    fn the_job_is_named_with_its_session_and_stopped_with_its_children() {
+        let t = tree();
+        let map = procs::by_pid(&t);
+        let dir = std::env::temp_dir().join(format!("sentinel-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("12372.json"), r#"{"pid":12372,"sessionId":"3820def4","cwd":"/Users/fredrikbranstrom/Projects/mannaminne","name":"mannaminne: index messages typed mid-turn"}"#).unwrap();
+        let s = owning_session(21313, &map, &dir).unwrap();
+        assert_eq!(s, ("mannaminne: index messages typed mid-turn".into(), "mannaminne".into(), "3820def4".into()));
+        assert_eq!(owning_session(36671, &map, &dir), None);
+        assert_eq!(procs::subtree(21312, &t), vec![21312, 21313]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn growth_is_per_minute() {
+        let mut v = VecDeque::new();
+        v.push_back((0, 2 * GB));
+        v.push_back((30, 5 * GB));
+        assert!((growth_per_min(&v) / GB as f64 - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn real_processes_read_in_process() {
+        let me = std::process::id() as i32;
+        let all = procs::list(unsafe { libc::getuid() });
+        let mine = all.iter().find(|p| p.pid == me).expect("own process listed");
+        assert!(mine.footprint > 0 && !mine.path.is_empty());
+    }
+
 }

@@ -27,6 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "5"
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
+libc = "0.2"
 thiserror = "1"
 
 [profile.release]
