@@ -176,6 +176,32 @@ pub fn owning_session(pid: i32, map: &HashMap<i32, &ProcInfo>, sessions_dir: &st
     None
 }
 
+/// Jobs a session announced in advance (~/.claude/hooks/hardware_busy.py, written by `hw-busy` and `memcap`): announcing
+/// pid -> (what, by). His words, 2026-12-15: "also when something is using the GPU or CPU or memory intensely and it's
+/// planned, I should be made aware always", and of this enforcer: "maybe this can be part of the system-sentinel or at
+/// least work in tandem with it somehow". An announced job already shows a notice on his screen.
+pub fn announced(dir: &std::path::Path) -> HashMap<i32, (String, String)> {
+    let mut out = HashMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        if e.path().extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(e.path()) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        let Some(pid) = v.get("pid").and_then(|x| x.as_i64()) else { continue };
+        let what = v.get("what").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let by = v.get("by").and_then(|x| x.as_str()).unwrap_or("hw-busy").to_string();
+        out.insert(pid as i32, (what, by));
+    }
+    out
+}
+
+/// The announcement a process falls under: its own, or that of a process it descends from.
+pub fn planned<'a>(pid: i32, map: &HashMap<i32, &ProcInfo>, ann: &'a HashMap<i32, (String, String)>) -> Option<&'a (String, String)> {
+    procs::ancestry(pid, map).iter().find_map(|a| ann.get(a))
+}
+
 fn under_memcap(pid: i32, map: &HashMap<i32, &ProcInfo>) -> bool {
     procs::ancestry(pid, map).iter().skip(1).any(|a| map.get(a).map_or(false, |p| p.name() == "memcap"))
 }
@@ -417,6 +443,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         }
         watches.retain(|pid, _| map.contains_key(pid));
         let allow = allowances();
+        let ann = announced(std::path::Path::new("/tmp/claude-hardware-busy"));
 
         for p in all.iter() {
             let Some(&k) = kinds.get(&p.pid) else { continue };
@@ -432,17 +459,26 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
             let rate = growth_per_min(&w.samples) / GIB;
             let ceiling = allow.get(&p.pid).copied().unwrap_or(ceiling_gb);
             let (from, sid) = describe(p, &map, &sessions);
+            let plan = planned(p.pid, &map, &ann);
+            let tag = match plan {
+                Some((what, _)) => format!("planned: {}", what),
+                None => "not announced in advance".to_string(),
+            };
 
             if fp >= warn_gb && rate > 0.2 && !w.warned {
                 w.warned = true;
                 let what = if k == Kind::Job { format!("I pause it at {:.0} GB", ceiling) } else { "a session process; I stop it only if the Mac runs critically short".into() };
-                warn!("Enforcer: {} (pid {}) {:.1} GB, +{:.1} GB/min, {}", p.name(), p.pid, fp, rate, from);
-                ctx.notify(AlertLevel::Warning, false, "Memory: job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}; {}", p.name(), fp, rate, from, what), &format!("A job is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
+                warn!("Enforcer: {} (pid {}) {:.1} GB, +{:.1} GB/min, {}, {}", p.name(), p.pid, fp, rate, from, tag);
+                if plan.is_none() {
+                    // An announced job is already on his screen; only an unannounced one is worth a second notice.
+                    ctx.notify(AlertLevel::Warning, false, "Memory: unannounced job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}, {}; {}", p.name(), fp, rate, from, tag, what), &format!("A job nobody announced is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
+                }
             }
-            if k == Kind::Job && fp >= ceiling && !p.stopped && !w.paused && !under_memcap(p.pid, &map) {
+            let own_budget = under_memcap(p.pid, &map) || plan.map_or(false, |(_, by)| by == "memcap");
+            if k == Kind::Job && fp >= ceiling && !p.stopped && !w.paused && !own_budget {
                 w.paused = true;
                 let tree = procs::subtree(p.pid, &all);
-                let msg = format!("Paused {} (pid {}) at {:.1} GB, {}", p.name(), p.pid, fp, from);
+                let msg = format!("Paused {} (pid {}) at {:.1} GB, {}, {}", p.name(), p.pid, fp, from, tag);
                 if cfg.dry_run {
                     warn!("Enforcer (dry run) would have: {}", msg);
                     continue;
@@ -450,9 +486,9 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
                 signal_all(&tree, libc::SIGSTOP);
                 if drill.is_none() {
-                    mark_attention(&format!("paused {} at {:.1} GB, {}. Resume: kill -CONT {}; stop: kill {}", p.name(), fp, from, p.pid, p.pid));
+                    mark_attention(&format!("paused {} at {:.1} GB, {}, {}. Resume: kill -CONT {}; stop: kill {}", p.name(), fp, from, tag, p.pid, p.pid));
                 }
-                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}. Resume: kill -CONT {}", p.name(), fp, from, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
+                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}, {}. Resume: kill -CONT {}", p.name(), fp, from, tag, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
                 flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop it (`kill {}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, p.pid, p.pid));
             } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
                 w.paused = true; // used here as "said once"
@@ -628,6 +664,20 @@ mod tests {
         assert_eq!(s, ("mannaminne: index messages typed mid-turn".into(), "mannaminne".into(), "3820def4".into()));
         assert_eq!(owning_session(36671, &map, &dir), None);
         assert_eq!(procs::subtree(21312, &t), vec![21312, 21313]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_job_below_an_announcement_is_planned() {
+        let t = tree();
+        let map = procs::by_pid(&t);
+        let dir = std::env::temp_dir().join(format!("sentinel-ann-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("21312.json"), r#"{"pid":21312,"uses":"memory, CPU","what":"transcribing 40 recordings","by":"memcap","since":"15:40"}"#).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not an announcement").unwrap();
+        let ann = announced(&dir);
+        assert_eq!(planned(21313, &map, &ann), Some(&("transcribing 40 recordings".to_string(), "memcap".to_string())));
+        assert_eq!(planned(36671, &map, &ann), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -23,10 +23,14 @@ matched against path and arguments), **session process** (`claude`, `codex`) or 
 whatever a session, a terminal or an agent started). Then:
 
 - a job past 3 GB and growing is announced once, by overlay and voice on the Mac, naming the Claude session that
-  started it (from `~/.claude/sessions/<pid>.json`);
+  started it (from `~/.claude/sessions/<pid>.json`), unless a session announced it in advance: a process under an entry in
+  `/tmp/claude-hardware-busy/` (written by `hw-busy` and `memcap`, `~/.claude/hooks/hardware_busy.py`) is a planned job,
+  already on his screen, so it gets no second notice; every warning and pause says *planned: <what>* or *not announced in
+  advance* (his words 2026-12-15: "also when something is using the GPU or CPU or memory intensely and it's planned, I
+  should be made aware always");
 - a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
   not offer. The session that started it is told at its next turn (`/tmp/claude-verify-flag-<session>.txt`). A job
-  under `memcap` keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
+  under `memcap` (found by name, or by an announcement with `by: memcap`) keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
 - when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
   under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
   1 GB or more is stopped (SIGTERM and SIGCONT, then SIGKILL after five seconds, with its children); a session process
