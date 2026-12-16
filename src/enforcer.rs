@@ -160,21 +160,17 @@ pub fn classify(p: &ProcInfo, uid: u32, self_pid: i32, roots: &[String], never: 
 }
 
 /// The Claude Code session a process belongs to: (session title, project folder name, session id).
-pub fn owning_session(pid: i32, map: &HashMap<i32, &ProcInfo>, sessions_dir: &std::path::Path) -> Option<(String, String, String)> {
-    for a in procs::ancestry(pid, map) {
-        let Some(p) = map.get(&a) else { continue };
-        if !p.is_claude() {
-            continue;
-        }
-        let raw = std::fs::read_to_string(sessions_dir.join(format!("{}.json", a))).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let title = v.get("name").and_then(|x| x.as_str()).unwrap_or("untitled").to_string();
-        let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("");
-        let project = cwd.rsplit('/').next().unwrap_or("").to_string();
-        let sid = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        return Some((title, project, sid));
-    }
-    None
+/// `claimed` gives the Claude Code pid a process's environment names, for a job whose shell has exited.
+pub fn owning_session(pid: i32, map: &HashMap<i32, &ProcInfo>, sessions_dir: &std::path::Path, claimed: impl Fn(i32) -> Option<i32>) -> Option<(String, String, String)> {
+    let is_claude = |a: &i32| map.get(a).map_or(false, |p| p.is_claude());
+    let owner = procs::ancestry(pid, map).into_iter().find(is_claude).or_else(|| claimed(pid).filter(is_claude))?;
+    let raw = std::fs::read_to_string(sessions_dir.join(format!("{}.json", owner))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let title = v.get("name").and_then(|x| x.as_str()).unwrap_or("untitled").to_string();
+    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("");
+    let project = cwd.rsplit('/').next().unwrap_or("").to_string();
+    let sid = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    Some((title, project, sid))
 }
 
 /// Jobs a session announced in advance (~/.claude/hooks/hardware_busy.py, written by `hw-busy` and `memcap`): announcing
@@ -239,6 +235,12 @@ pub fn allow(pid: i32, gb: f64) -> anyhow::Result<()> {
     m.insert(pid.to_string(), gb);
     std::fs::write(dir.join("allow.json"), serde_json::to_string_pretty(&m)?)?;
     Ok(())
+}
+
+/// The commands that resume and that stop a paused job. A pause freezes the job with everything below it.
+fn pause_advice(tree: &[i32]) -> (String, String) {
+    let pids = tree.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+    (format!("kill -CONT {}", pids), format!("kill -KILL {}", pids))
 }
 
 fn signal_all(pids: &[i32], sig: i32) {
@@ -332,7 +334,7 @@ fn flag_session(sid: &str, text: &str) {
 }
 
 fn describe(p: &ProcInfo, map: &HashMap<i32, &ProcInfo>, sessions: &std::path::Path) -> (String, String) {
-    match owning_session(p.pid, map, sessions) {
+    match owning_session(p.pid, map, sessions, procs::session_pid_from_env) {
         Some((title, project, sid)) => (format!("from session \"{}\" ({})", title, project), sid),
         None => (String::from("not from a Claude session"), String::new()),
     }
@@ -449,7 +451,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         if drill.is_none() {
             // Cores instead of memory, and a flag only: see cpu.rs.
             let live = crate::cpu::sessions(&sessions, &map);
-            for f in cpu_watch.tick(crate::cpu::now_ns(), &all, &live, |pid| planned(pid, &map, &ann).is_some(), crate::cpu::times) {
+            for f in cpu_watch.tick(crate::cpu::now_ns(), &all, &live, |pid| planned(pid, &map, &ann).is_some(), crate::cpu::times, procs::session_pid_from_env) {
                 let (title, body, spoken) = f.notice();
                 warn!("Enforcer: {}: {}", title, body);
                 ctx.notify(AlertLevel::Warning, false, &title, &body, &spoken);
@@ -496,11 +498,12 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
                 error!("Enforcer: {} (and {} below it)", msg, tree.len() - 1);
                 signal_all(&tree, libc::SIGSTOP);
+                let (resume, stop) = pause_advice(&tree);
                 if drill.is_none() {
-                    mark_attention(&format!("paused {} at {:.1} GB, {}, {}. Resume: kill -CONT {}; stop: kill {}", p.name(), fp, from, tag, p.pid, p.pid));
+                    mark_attention(&format!("paused {} at {:.1} GB, {}, {}. Resume: {}; stop: {}", p.name(), fp, from, tag, resume, stop));
                 }
-                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}, {}. Resume: kill -CONT {}", p.name(), fp, from, tag, p.pid), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
-                flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop it (`kill {}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, p.pid, p.pid));
+                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}, {}. Resume: {}", p.name(), fp, from, tag, resume), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
+                flag_session(&sid, &format!("system-sentinel paused your {} (pid {}), and everything it started, at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop all of it (`{}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all; `{}` resumes it. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, stop, resume, p.pid));
             } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
                 w.paused = true; // used here as "said once"
                 ctx.notify(AlertLevel::Warning, false, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
@@ -669,8 +672,55 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sentinel-term-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("30000.json"), r#"{"pid":30000,"sessionId":"77aa","cwd":"/Users/fredrikbranstrom/Projects/parser","name":"Fix the parser"}"#).unwrap();
-        assert_eq!(owning_session(30001, &map, &dir), Some(("Fix the parser".into(), "parser".into(), "77aa".into())));
+        assert_eq!(owning_session(30001, &map, &dir, |_| None), Some(("Fix the parser".into(), "parser".into(), "77aa".into())));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_job_left_behind_is_still_named_with_its_session() {
+        let mut t = tree();
+        t.push(p(40000, 1, "/opt/homebrew/bin/rg", 7.0));
+        let map = procs::by_pid(&t);
+        let dir = std::env::temp_dir().join(format!("sentinel-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("12372.json"), r#"{"pid":12372,"sessionId":"77aa","cwd":"/Users/fredrikbranstrom/Projects/parser","name":"Fix the parser"}"#).unwrap();
+        std::fs::write(dir.join("7767.json"), r#"{"pid":7767,"sessionId":"88bb","cwd":"/tmp/x","name":"not a session"}"#).unwrap();
+        assert_eq!(owning_session(40000, &map, &dir, |_| Some(12372)), Some(("Fix the parser".into(), "parser".into(), "77aa".into())));
+        assert_eq!(owning_session(40000, &map, &dir, |_| Some(7767)), None); // that number is not a Claude Code process today
+        assert_eq!(owning_session(40000, &map, &dir, |_| None), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_advice_for_a_paused_job_reaches_its_children() {
+        use std::io::BufRead;
+        let mut sh = Command::new("/bin/bash").args(["-c", "sleep 60 & echo $!; wait"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(sh.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let tree = [sh.id() as i32, line.trim().parse::<i32>().unwrap()];
+        let uid = unsafe { libc::getuid() };
+        let frozen = |pid: i32| procs::list(uid).iter().any(|p| p.pid == pid && p.stopped);
+        let settle = || std::thread::sleep(Duration::from_millis(500));
+        let run_advice = |cmd: &str| {
+            Command::new("/bin/sh").args(["-c", cmd]).status().unwrap();
+            settle();
+        };
+        let (resume, stop) = pause_advice(&tree);
+        signal_all(&tree, libc::SIGSTOP);
+        settle();
+        let was_frozen = frozen(tree[0]) && frozen(tree[1]);
+        run_advice(&resume);
+        let resumed = !frozen(tree[0]) && !frozen(tree[1]);
+        signal_all(&tree, libc::SIGSTOP);
+        settle();
+        run_advice(&stop);
+        let _ = sh.try_wait();
+        let child_left = frozen(tree[1]);
+        signal_all(&tree, libc::SIGKILL); // whatever happened, leave nothing behind
+        let _ = sh.wait();
+        assert!(was_frozen);
+        assert!(resumed, "`{resume}` left part of the job frozen");
+        assert!(!child_left, "`{stop}` left the job's child frozen");
     }
 
     #[test]
@@ -689,9 +739,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sentinel-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("12372.json"), r#"{"pid":12372,"sessionId":"3820def4","cwd":"/Users/fredrikbranstrom/Projects/mannaminne","name":"mannaminne: index messages typed mid-turn"}"#).unwrap();
-        let s = owning_session(21313, &map, &dir).unwrap();
+        let s = owning_session(21313, &map, &dir, |_| None).unwrap();
         assert_eq!(s, ("mannaminne: index messages typed mid-turn".into(), "mannaminne".into(), "3820def4".into()));
-        assert_eq!(owning_session(36671, &map, &dir), None);
+        assert_eq!(owning_session(36671, &map, &dir, |_| None), None);
         assert_eq!(procs::subtree(21312, &t), vec![21312, 21313]);
         let _ = std::fs::remove_dir_all(dir);
     }

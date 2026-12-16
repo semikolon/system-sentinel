@@ -96,8 +96,9 @@ pub fn list(uid: u32) -> Vec<ProcInfo> {
     out
 }
 
-/// The process's arguments, read in memory only (KERN_PROCARGS2), joined by spaces. Never log or send this.
-pub fn args(pid: i32) -> Option<String> {
+/// What KERN_PROCARGS2 returns for a process: its path, arguments and environment. These hold secrets: read in memory
+/// only, never log or send them.
+fn procargs(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) };
@@ -112,7 +113,12 @@ pub fn args(pid: i32) -> Option<String> {
         return None;
     }
     buf.truncate(size);
-    let argc = i32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+    Some(buf)
+}
+
+/// The argument count, and where the arguments begin (after the program's path and its padding).
+fn argv_start(buf: &[u8]) -> Option<(usize, usize)> {
+    let argc = i32::from_ne_bytes(buf.get(0..4)?.try_into().ok()?).max(0) as usize;
     let mut i = 4;
     while i < buf.len() && buf[i] != 0 {
         i += 1; // exec path
@@ -120,12 +126,28 @@ pub fn args(pid: i32) -> Option<String> {
     while i < buf.len() && buf[i] == 0 {
         i += 1; // padding
     }
-    let args: Vec<String> = buf[i..]
-        .split(|&b| b == 0)
-        .take(argc)
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
+    Some((argc, i))
+}
+
+/// The process's arguments joined by spaces. Never log or send this.
+pub fn args(pid: i32) -> Option<String> {
+    let buf = procargs(pid)?;
+    let (argc, i) = argv_start(&buf)?;
+    let args: Vec<String> = buf[i..].split(|&b| b == 0).take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     Some(args.join(" "))
+}
+
+fn parse_claude_pid(buf: &[u8]) -> Option<i32> {
+    let (argc, i) = argv_start(buf)?;
+    let value = buf[i..].split(|&b| b == 0).skip(argc).find_map(|entry| entry.strip_prefix(b"CLAUDE_PID="))?;
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+/// The pid of the Claude Code process a program was started from. Claude Code puts it in the environment of every
+/// command it runs, and a program keeps it after its shell has exited and left it to launchd. Nothing but this one
+/// number leaves the function.
+pub fn session_pid_from_env(pid: i32) -> Option<i32> {
+    parse_claude_pid(&procargs(pid)?)
 }
 
 pub fn by_pid(procs: &[ProcInfo]) -> HashMap<i32, &ProcInfo> {
@@ -160,4 +182,31 @@ pub fn subtree(pid: i32, procs: &[ProcInfo]) -> Vec<i32> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shape KERN_PROCARGS2 returns: argc, the program's path, padding, the arguments, then the environment.
+    fn procargs(argv: &[&str], env: &[&str]) -> Vec<u8> {
+        let mut b = (argv.len() as i32).to_ne_bytes().to_vec();
+        b.extend(b"/opt/homebrew/bin/python3\0\0\0");
+        for s in argv.iter().chain(env) {
+            b.extend(s.as_bytes());
+            b.push(0);
+        }
+        b.push(0);
+        b
+    }
+
+    #[test]
+    fn the_session_that_started_a_program_is_read_from_its_environment() {
+        let read = |argv: &[&str], env: &[&str]| parse_claude_pid(&procargs(argv, env));
+        assert_eq!(read(&["python3", "-c", "x"], &["HOME=/Users/x", "CLAUDE_PID=62990", "PATH=/bin"]), Some(62990));
+        assert_eq!(read(&["python3"], &["HOME=/Users/x"]), None);
+        assert_eq!(read(&["rg", "CLAUDE_PID=1234"], &["HOME=/Users/x"]), None); // an argument is not the environment
+        assert_eq!(read(&["x"], &["CLAUDE_PID=not a number"]), None);
+        assert_eq!(parse_claude_pid(&[1, 0]), None);
+    }
 }

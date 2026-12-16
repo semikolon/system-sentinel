@@ -30,7 +30,8 @@ whatever a session, a terminal or an agent started). Then:
   advance* (his words 2026-12-15: "also when something is using the GPU or CPU or memory intensely and it's planned, I
   should be made aware always");
 - a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
-  not offer. The session that started it is told at its next turn (`/tmp/claude-verify-flag-<session>.txt`). A job
+  not offer. The notice gives the commands that resume or stop the job *and* its children (a signal to the job alone
+  leaves the children frozen). The session that started it is told at its next tool call (`/tmp/claude-verify-flag-<session>.txt`). A job
   under `memcap` (found by name, or by an announcement with `by: memcap`) keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
 - when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
   under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
@@ -65,7 +66,9 @@ command's text) does not. How it counts, every 5 seconds:
 - running sessions come from `~/.claude/sessions/<pid>.json`; a record whose pid is no longer a Claude Code process is
   stale;
 - a program counts for the nearest session above it in the process tree, and goes on counting for it if its shell exits
-  and leaves it running; the Claude Code process itself is left out;
+  and leaves it running; one left behind before the watcher ever saw it (`nohup job &`) counts for the session named in
+  its environment (`CLAUDE_PID`, which Claude Code sets for every command; macOS hides the environment of its own
+  programs, so a left-behind `/bin/sh` loop is not seen); the Claude Code process itself is left out;
 - a program that starts and exits between two readings counts through the parent that waits for it;
 - programs announced in advance (`/tmp/claude-hardware-busy/`, as for the 3 GB warning) are left out, since they already
   show a notice.

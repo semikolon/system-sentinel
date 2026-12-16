@@ -109,6 +109,10 @@ impl Flag {
     }
 }
 
+/// A reading closer to the previous one than this is skipped. The enforcer reads every five seconds, but after a
+/// reading that stalled it catches up with readings milliseconds apart, and those measure nothing.
+const MIN_GAP_NS: u64 = 2_000_000_000;
+
 /// A process as it was at the last reading, and the session it counted for.
 struct Seen {
     times: Times,
@@ -131,16 +135,19 @@ pub struct CpuWatch {
     last: Option<u64>,
     seen: HashMap<i32, Seen>,
     episodes: HashMap<i32, Episode>,
+    /// pid -> when it started, and the Claude Code pid its environment names. Read once per process.
+    claims: HashMap<i32, (u64, Option<i32>)>,
 }
 
 impl CpuWatch {
     /// `percent`: the line, 100 per core. `seconds`: how long in a row it must be held.
     pub fn new(percent: f64, seconds: u64) -> Self {
-        Self { line: percent / 100.0, hold_ns: seconds * 1_000_000_000, last: None, seen: HashMap::new(), episodes: HashMap::new() }
+        Self { line: percent / 100.0, hold_ns: seconds * 1_000_000_000, last: None, seen: HashMap::new(), episodes: HashMap::new(), claims: HashMap::new() }
     }
 
     /// One reading. Returns the sessions that have just held the line long enough; each comes once per episode.
-    /// `planned` says whether a process was announced in advance; `read` gives a process's counters.
+    /// `planned` says whether a process was announced in advance; `read` gives a process's counters; `claimed` gives
+    /// the Claude Code pid a process's environment names.
     pub fn tick(
         &mut self,
         now: u64,
@@ -148,11 +155,16 @@ impl CpuWatch {
         sessions: &HashMap<i32, Session>,
         planned: impl Fn(i32) -> bool,
         read: impl Fn(i32) -> Option<Times>,
+        claimed: impl Fn(i32) -> Option<i32>,
     ) -> Vec<Flag> {
+        if self.last.is_some_and(|last| now < last + MIN_GAP_NS) {
+            return vec![];
+        }
         let map = procs::by_pid(all);
 
-        // Whose each process is: the nearest session above it. Failing that, the session it (or something above it)
-        // counted for last time: a program whose shell has exited is handed to launchd and keeps running.
+        // Whose each process is: the nearest session above it. A program whose shell has exited is handed to launchd
+        // and keeps running: it stays with the session it (or something above it) counted for last time, and one that
+        // was left behind before we ever looked goes to the session its environment names.
         let mut owned: HashMap<i32, (i32, Times)> = HashMap::new();
         for p in all {
             if sessions.contains_key(&p.pid) {
@@ -166,10 +178,28 @@ impl CpuWatch {
                     (same && sessions.contains_key(&seen.session)).then_some(seen.session)
                 })
             });
-            let Some(owner) = owner else { continue };
             let Some(t) = read(p.pid) else { continue };
+            let owner = match owner {
+                Some(owner) => owner,
+                None => {
+                    let claim = match self.claims.get(&p.pid) {
+                        Some((started, claim)) if *started == t.started => *claim,
+                        _ => {
+                            let claim = claimed(p.pid);
+                            self.claims.insert(p.pid, (t.started, claim));
+                            claim
+                        }
+                    };
+                    // pids are reused, so the session named must be older than the program
+                    match claim.filter(|s| sessions.contains_key(s) && read(*s).is_some_and(|root| root.started <= t.started)) {
+                        Some(owner) => owner,
+                        None => continue,
+                    }
+                }
+            };
             owned.insert(p.pid, (owner, t));
         }
+        self.claims.retain(|pid, _| map.contains_key(pid));
 
         let mut used: HashMap<i32, HashMap<String, (u64, HashSet<i32>)>> = HashMap::new();
         let last = self.last.replace(now);
@@ -267,6 +297,8 @@ mod tests {
         times: HashMap<i32, Times>,
         sessions: HashMap<i32, Session>,
         planned: HashSet<i32>,
+        /// Program -> the Claude Code pid its environment names.
+        claims: HashMap<i32, i32>,
         now: u64,
         watch: CpuWatch,
     }
@@ -278,6 +310,7 @@ mod tests {
                 times: HashMap::new(),
                 sessions: HashMap::new(),
                 planned: HashSet::new(),
+                claims: HashMap::new(),
                 now: 1000 * S,
                 watch: CpuWatch::new(300.0, 60),
             };
@@ -300,8 +333,8 @@ mod tests {
             self.times.remove(&pid);
         }
         fn read(&mut self) -> Vec<Flag> {
-            let (times, planned) = (self.times.clone(), self.planned.clone());
-            self.watch.tick(self.now, &self.procs, &self.sessions, |p| planned.contains(&p), |p| times.get(&p).copied())
+            let (times, planned, claims) = (self.times.clone(), self.planned.clone(), self.claims.clone());
+            self.watch.tick(self.now, &self.procs, &self.sessions, |p| planned.contains(&p), |p| times.get(&p).copied(), |p| claims.get(&p).copied())
         }
         /// Let `seconds` pass with each listed process using that many cores, reading every five seconds.
         fn run(&mut self, seconds: u64, busy: &[(i32, f64)]) -> Vec<Flag> {
@@ -441,6 +474,38 @@ mod tests {
             p.ppid = 1;
         }
         assert_eq!(m.run(40, &busy).len(), 1);
+    }
+
+    #[test]
+    fn a_program_left_behind_at_once_counts_for_the_session_that_started_it() {
+        // `nohup job &` in a command that returns: the program belongs to launchd before we have ever looked at it.
+        let mut m = Mac::new();
+        m.add(700, 1, PYTHON);
+        m.claims.insert(700, 100);
+        let flags = m.run(65, &[(700, 4.0)]);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].session.folder, "parser");
+    }
+
+    #[test]
+    fn a_program_older_than_the_session_it_names_is_left_out() {
+        // Pids are reused: the Claude Code process with that number today did not start this.
+        let mut m = Mac::new();
+        m.add(700, 1, PYTHON);
+        m.times.get_mut(&700).unwrap().started = 10 * S;
+        m.claims.insert(700, 100);
+        assert!(m.run(300, &[(700, 4.0)]).is_empty());
+    }
+
+    #[test]
+    fn a_reading_right_after_another_does_not_start_the_minute_over() {
+        // When one reading stalls, the loop catches up with readings milliseconds apart.
+        let mut m = Mac::new();
+        let busy = m.loops(4);
+        assert!(m.run(40, &busy).is_empty());
+        m.now += S / 500;
+        assert!(m.read().is_empty());
+        assert_eq!(m.run(20, &busy).len(), 1);
     }
 
     #[test]
