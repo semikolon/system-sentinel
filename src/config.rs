@@ -50,6 +50,10 @@ pub struct EnforcerConfig {
     pub ntfy_topic: String,
     /// Apps relaunched (open -g -a) when they vanish, e.g. after a crash; at most three times in ten minutes.
     pub keep_running: Vec<String>,
+    /// A Claude Code session whose programs use this much CPU together (100 = one core) is flagged...
+    pub cpu_flag_percent: f64,
+    /// ...once they have used it for this many seconds in a row.
+    pub cpu_flag_seconds: u64,
 }
 
 impl Default for EnforcerConfig {
@@ -73,6 +77,8 @@ impl Default for EnforcerConfig {
             silent_alert_minutes: 5,
             ntfy_topic: "fleet".to_string(),
             keep_running: vec!["Hammerspoon".to_string()],
+            cpu_flag_percent: 300.0,
+            cpu_flag_seconds: 60,
         }
     }
 }

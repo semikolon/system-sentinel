@@ -4,6 +4,7 @@
 //! Sends notifications via Hammerspoon when anomalies are detected.
 
 mod config;
+mod cpu;
 mod detector;
 mod enforcer;
 mod keepalive;

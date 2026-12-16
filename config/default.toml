@@ -55,6 +55,12 @@ persistent_breach_threshold = 5
 # Aligns with TTS daemon away_mode threshold; prevents overnight narration spam
 idle_threshold_minutes = 10
 
+[enforcer]
+# Flag (never pause or stop) a Claude Code session whose programs use this much CPU
+# together, for this many seconds in a row. 100 is one core.
+cpu_flag_percent = 300
+cpu_flag_seconds = 60
+
 [notification]
 # Use Hammerspoon alerts (requires Hammerspoon + hs CLI)
 use_hammerspoon = true

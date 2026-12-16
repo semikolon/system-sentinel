@@ -50,6 +50,28 @@ It is one of three layers against a memory-heavy job taking the Mac down; the ot
 a budget) and the `heavy-job-guard` hook in Claude Code. Why this Mac needs them: macOS has no per-process memory limit
 and no early killer, the 16 GB is shared with the GPU, and swap lives on a nearly full disk.
 
+## CPU flag: a session keeping several cores busy (since 2026-12-16)
+
+When the programs a Claude Code session started use three cores or more between them for 60 seconds in a row, the
+watcher says so once, by overlay and voice on the Mac (the channel of the 3 GB warning above), naming the session's
+title and folder, how many cores, for how long and the busiest programs. It only flags: nothing is paused, nothing is
+stopped, nothing goes to the phone. It says it again only after that session has dropped below the line and then held
+it for another 60 seconds.
+
+It reads what runs, so it catches a load started from inside a script, which the `heavy-job-guard` hook (it reads the
+command's text) does not. How it counts, every 5 seconds:
+
+- running sessions come from `~/.claude/sessions/<pid>.json`; a record whose pid is no longer a Claude Code process is
+  stale;
+- a program counts for the nearest session above it in the process tree, and goes on counting for it if its shell exits
+  and leaves it running; the Claude Code process itself is left out;
+- a program that starts and exits between two readings counts through the parent that waits for it;
+- programs announced in advance (`/tmp/claude-hardware-busy/`, as for the 3 GB warning) are left out, since they already
+  show a notice.
+
+Both numbers are under `[enforcer]` in the config file: `cpu_flag_percent` (300; 100 is one core) and
+`cpu_flag_seconds` (60). The code and its tests are in `src/cpu.rs`.
+
 ## Configuration
 Config file location: `~/.config/system-sentinel/config.toml`
 

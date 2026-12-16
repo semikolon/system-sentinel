@@ -385,10 +385,11 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let mut last_silent_alert: Option<Instant> = None;
     let mut last_log = Instant::now() - Duration::from_secs(cfg.log_every_seconds);
     let mut keep = crate::keepalive::KeepAlive::new(cfg.keep_running.clone());
+    let mut cpu_watch = crate::cpu::CpuWatch::new(cfg.cpu_flag_percent, cfg.cpu_flag_seconds);
     let (warn_gb, ceiling_gb) = if drill.is_some() { (0.5, 1.0) } else { (cfg.warn_gb, cfg.ceiling_gb) };
     info!(
-        "Enforcer armed: every {}s; warns about a job past {:.1} GB and growing, pauses one past {:.1} GB; at critical (memory <{}% free twice, pressure critical twice, disk <{} GB, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
-        cfg.interval_seconds, warn_gb, ceiling_gb, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
+        "Enforcer armed: every {}s; warns about a job past {:.1} GB and growing, pauses one past {:.1} GB, flags a session whose programs use {:.0} % CPU for {}s; at critical (memory <{}% free twice, pressure critical twice, disk <{} GB, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
+        cfg.interval_seconds, warn_gb, ceiling_gb, cfg.cpu_flag_percent, cfg.cpu_flag_seconds, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
         cfg.swap_window_seconds, if cfg.dry_run { " (dry run)" } else { "" }, if drill.is_some() { " (DRILL)" } else { "" }
     );
     let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_seconds));
@@ -444,6 +445,15 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         watches.retain(|pid, _| map.contains_key(pid));
         let allow = allowances();
         let ann = announced(std::path::Path::new("/tmp/claude-hardware-busy"));
+        if drill.is_none() {
+            // Cores instead of memory, and a flag only: see cpu.rs.
+            let live = crate::cpu::sessions(&sessions, &map);
+            for f in cpu_watch.tick(crate::cpu::now_ns(), &all, &live, |pid| planned(pid, &map, &ann).is_some(), crate::cpu::times) {
+                let (title, body, spoken) = f.notice();
+                warn!("Enforcer: {}: {}", title, body);
+                ctx.notify(AlertLevel::Warning, false, &title, &body, &spoken);
+            }
+        }
 
         for p in all.iter() {
             let Some(&k) = kinds.get(&p.pid) else { continue };
