@@ -216,7 +216,19 @@ pub fn growth_per_min(samples: &VecDeque<(u64, u64)>) -> f64 {
 struct Watch {
     samples: VecDeque<(u64, u64)>,
     warned: bool,
-    paused: bool,
+    /// The job's size in GB when it was paused.
+    paused_at: Option<f64>,
+    /// A large session process has been mentioned once.
+    said: bool,
+}
+
+/// How much more a job may grow after somebody has resumed it, before it is paused again.
+const ROOM_AFTER_RESUME_GB: f64 = 2.0;
+
+/// Is this job, at `gb`, to be paused now? A job that was paused and then resumed gets to run, until it has grown by
+/// `ROOM_AFTER_RESUME_GB` more. Without the second pause, one `kill -CONT` lifted the ceiling for the rest of its life.
+fn due_for_pause(gb: f64, ceiling: f64, paused_at: Option<f64>, frozen: bool) -> bool {
+    !frozen && gb >= ceiling && paused_at.map_or(true, |at| gb >= at + ROOM_AFTER_RESUME_GB)
 }
 
 /// Per-job ceilings he raised on his word: ~/.local/state/system-sentinel/allow.json, {"<pid>": <GB>}.
@@ -488,8 +500,8 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
             }
             let own_budget = under_memcap(p.pid, &map) || plan.map_or(false, |(_, by)| by == "memcap");
-            if k == Kind::Job && fp >= ceiling && !p.stopped && !w.paused && !own_budget {
-                w.paused = true;
+            if k == Kind::Job && !own_budget && due_for_pause(fp, ceiling, w.paused_at, p.stopped) {
+                w.paused_at = Some(fp);
                 let tree = procs::subtree(p.pid, &all);
                 let msg = format!("Paused {} (pid {}) at {:.1} GB, {}, {}", p.name(), p.pid, fp, from, tag);
                 if cfg.dry_run {
@@ -504,8 +516,8 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
                 ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}, {}. Resume: {}", p.name(), fp, from, tag, resume), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
                 flag_session(&sid, &format!("system-sentinel paused your {} (pid {}), and everything it started, at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop all of it (`{}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all; `{}` resumes it. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, stop, resume, p.pid));
-            } else if k == Kind::SessionRoot && fp >= ceiling && !w.paused {
-                w.paused = true; // used here as "said once"
+            } else if k == Kind::SessionRoot && fp >= ceiling && !w.said {
+                w.said = true;
                 ctx.notify(AlertLevel::Warning, false, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
             }
         }
@@ -721,6 +733,16 @@ mod tests {
         assert!(was_frozen);
         assert!(resumed, "`{resume}` left part of the job frozen");
         assert!(!child_left, "`{stop}` left the job's child frozen");
+    }
+
+    #[test]
+    fn a_resumed_job_is_paused_again_if_it_keeps_growing() {
+        assert!(!due_for_pause(5.9, 6.0, None, false));
+        assert!(due_for_pause(6.1, 6.0, None, false));
+        assert!(!due_for_pause(6.1, 6.0, Some(6.1), true), "already frozen");
+        assert!(!due_for_pause(6.4, 6.0, Some(6.1), false), "just resumed: it gets to run");
+        assert!(due_for_pause(8.2, 6.0, Some(6.1), false), "resumed and 2 GB bigger: the ceiling still means something");
+        assert!(!due_for_pause(8.2, 12.0, Some(6.1), false), "a ceiling raised on his word holds");
     }
 
     #[test]

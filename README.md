@@ -31,7 +31,7 @@ whatever a session, a terminal or an agent started). Then:
   should be made aware always");
 - a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
   not offer. The notice gives the commands that resume or stop the job *and* its children (a signal to the job alone
-  leaves the children frozen). The session that started it is told at its next tool call (`/tmp/claude-verify-flag-<session>.txt`). A job
+  leaves the children frozen). A resumed job is paused again if it grows another 2 GB. The session that started it is told at its next tool call (`/tmp/claude-verify-flag-<session>.txt`). A job
   under `memcap` (found by name, or by an announcement with `by: memcap`) keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
 - when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
   under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
