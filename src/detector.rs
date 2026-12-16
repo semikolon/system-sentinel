@@ -604,8 +604,8 @@ mod tests {
         let m_low_mem = mock_metrics(70.0, 90.0, None);
         assert!(detector.check(&m_low_mem).is_none(), "Swap alert should be suppressed when memory is low");
 
-        // High swap (90%) and high memory (85%)
-        let m_high_mem = mock_metrics(85.0, 90.0, None);
+        // High swap (90%) and memory above the 85% gate
+        let m_high_mem = mock_metrics(86.0, 90.0, None);
         let a = detector.check(&m_high_mem).expect("Should alert when memory is high");
         assert_eq!(a.anomaly_type, AnomalyType::Swap);
     }

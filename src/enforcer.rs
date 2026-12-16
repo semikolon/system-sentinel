@@ -152,9 +152,10 @@ pub fn classify(p: &ProcInfo, uid: u32, self_pid: i32, roots: &[String], never: 
     if never.iter().any(|k| p.path.contains(k.as_str()) || args.map_or(false, |a| a.contains(k.as_str()))) {
         return Kind::Protected;
     }
-    match p.name() {
-        "claude" | "codex" => Kind::SessionRoot,
-        _ => Kind::Job,
+    if p.is_claude() || p.name() == "codex" {
+        Kind::SessionRoot
+    } else {
+        Kind::Job
     }
 }
 
@@ -162,7 +163,7 @@ pub fn classify(p: &ProcInfo, uid: u32, self_pid: i32, roots: &[String], never: 
 pub fn owning_session(pid: i32, map: &HashMap<i32, &ProcInfo>, sessions_dir: &std::path::Path) -> Option<(String, String, String)> {
     for a in procs::ancestry(pid, map) {
         let Some(p) = map.get(&a) else { continue };
-        if p.name() != "claude" {
+        if !p.is_claude() {
             continue;
         }
         let raw = std::fs::read_to_string(sessions_dir.join(format!("{}.json", a))).ok()?;
@@ -652,6 +653,24 @@ mod tests {
         for pid in [7767, 98918, 12371, 47577, 47784, 411] {
             assert_eq!(kind(&t, pid), Kind::Protected, "pid {}", pid);
         }
+    }
+
+    #[test]
+    fn a_terminal_session_is_a_session_and_not_a_job() {
+        // What ~/.local/bin/claude resolves to on this Mac, 2026-12-16: the program is named by its version.
+        let mut t = tree();
+        t.push(p(30000, 1, "/Users/fredrikbranstrom/.local/share/claude/versions/2.1.263", 7.0));
+        t.push(p(30001, 30000, "/opt/homebrew/bin/rg", 0.4));
+        t.push(p(30002, 1, "/Users/fredrikbranstrom/Projects/claude/versions/big-job", 7.0));
+        assert_eq!(kind(&t, 30000), Kind::SessionRoot);
+        assert_eq!(kind(&t, 30001), Kind::Job);
+        assert_eq!(kind(&t, 30002), Kind::Job); // a folder that only happens to be called claude/versions
+        let map = procs::by_pid(&t);
+        let dir = std::env::temp_dir().join(format!("sentinel-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("30000.json"), r#"{"pid":30000,"sessionId":"77aa","cwd":"/Users/fredrikbranstrom/Projects/parser","name":"Fix the parser"}"#).unwrap();
+        assert_eq!(owning_session(30001, &map, &dir), Some(("Fix the parser".into(), "parser".into(), "77aa".into())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

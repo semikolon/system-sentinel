@@ -19,7 +19,8 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
 Every 5 seconds it reads every process in-process (libproc: parent, owner, executable path, footprint; never full
 command lines in logs or pushes) and sorts each of his into a kind: **protected** (programs under `/Applications`,
 `~/Applications`, `/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`, `/Library/Apple`; other users'; `never_kill_patterns`,
-matched against path and arguments), **session process** (`claude`, `codex`) or **job** (everything else of his:
+matched against path and arguments), **session process** (`claude`, a terminal session's
+`~/.local/share/claude/versions/<version>`, `codex`) or **job** (everything else of his:
 whatever a session, a terminal or an agent started). Then:
 
 - a job past 3 GB and growing is announced once, by overlay and voice on the Mac, naming the Claude session that

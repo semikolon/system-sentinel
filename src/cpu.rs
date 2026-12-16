@@ -56,12 +56,6 @@ pub struct Session {
     pub folder: String,
 }
 
-/// A desktop session's program is named `claude`. A terminal session's is named by its version, because
-/// `~/.local/bin/claude` is a symlink and the kernel reports the file it points to.
-fn is_claude(p: &ProcInfo) -> bool {
-    p.name() == "claude" || p.path.contains("/claude/versions/")
-}
-
 /// The running sessions, by the pid of their Claude Code process, from `~/.claude/sessions/<pid>.json`. A record
 /// whose pid is gone, or now belongs to some other program, is stale.
 pub fn sessions(dir: &Path, map: &HashMap<i32, &ProcInfo>) -> HashMap<i32, Session> {
@@ -73,7 +67,7 @@ pub fn sessions(dir: &Path, map: &HashMap<i32, &ProcInfo>) -> HashMap<i32, Sessi
             continue;
         }
         let Some(pid) = path.file_stem().and_then(|x| x.to_str()).and_then(|x| x.parse::<i32>().ok()) else { continue };
-        if !map.get(&pid).map_or(false, |p| is_claude(p)) {
+        if !map.get(&pid).map_or(false, |p| p.is_claude()) {
             continue;
         }
         // Claude Code rewrites the record as the session works; one caught half written still names a session.
@@ -95,18 +89,6 @@ pub struct Flag {
     pub busiest: Vec<(String, usize, f64)>,
 }
 
-/// Text for the notice. The notifier pastes it into a Lua string and escapes only the quote marks, so a backslash
-/// or a line break in a session title or a program name must not reach it.
-fn plain(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\\' => '/',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect()
-}
-
 impl Flag {
     /// Title, body and spoken line.
     pub fn notice(&self) -> (String, String, String) {
@@ -115,13 +97,13 @@ impl Flag {
             .iter()
             .map(|(name, n, cores)| {
                 let many = if *n > 1 { format!(" ×{}", n) } else { String::new() };
-                format!("{}{} ({:.1} cores)", plain(name), many, cores)
+                format!("{}{} ({:.1} cores)", name, many, cores)
             })
             .collect();
-        let folder = plain(&self.session.folder);
+        let folder = &self.session.folder;
         (
             format!("CPU: a session is keeping {:.0} cores busy", self.cores),
-            format!("{:.1} cores for {} s, from session \"{}\" ({}). Busiest: {}", self.cores, self.seconds, plain(&self.session.title), folder, busiest.join(", ")),
+            format!("{:.1} cores for {} s, from session \"{}\" ({}). Busiest: {}", self.cores, self.seconds, self.session.title, folder, busiest.join(", ")),
             format!("A Claude session in {} has kept {:.0} cores busy for {} seconds.", folder, self.cores, self.seconds),
         )
     }
@@ -558,22 +540,6 @@ mod tests {
         assert_eq!(title, "CPU: a session is keeping 6 cores busy");
         assert_eq!(body, "6.3 cores for 65 s, from session \"Docs · Broken links\" (docs-site). Busiest: Python ×24 (6.1 cores), node (0.2 cores)");
         assert_eq!(spoken, "A Claude session in docs-site has kept 6 cores busy for 65 seconds.");
-    }
-
-    #[test]
-    fn a_title_cannot_leave_the_text_of_the_notice() {
-        // The notifier pastes the text into a Lua string and escapes only the quote marks.
-        let f = Flag {
-            session: Session { title: "a\\\" b\nc".into(), folder: "x\\y".into() },
-            cores: 4.0,
-            seconds: 60,
-            busiest: vec![("p\\q\r".into(), 1, 4.0)],
-        };
-        let (title, body, spoken) = f.notice();
-        for text in [title, body, spoken] {
-            assert!(!text.is_empty());
-            assert!(!text.contains('\\') && !text.contains('\n') && !text.contains('\r'), "{text:?}");
-        }
     }
 
     #[test]

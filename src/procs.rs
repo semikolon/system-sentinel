@@ -24,6 +24,12 @@ impl ProcInfo {
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or("")
     }
+
+    /// Is this a Claude Code session's own program? A desktop session's is named `claude`. A terminal session's is
+    /// named by its version, because `~/.local/bin/claude` is a symlink and the kernel reports the file it points to.
+    pub fn is_claude(&self) -> bool {
+        self.name() == "claude" || self.path.contains("/.local/share/claude/versions/")
+    }
 }
 
 /// Physical footprint (RUSAGE_INFO_V2, ri_phys_footprint at byte 72).
