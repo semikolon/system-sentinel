@@ -77,7 +77,7 @@ impl Default for EnforcerConfig {
             silent_alert_minutes: 5,
             ntfy_topic: "fleet".to_string(),
             keep_running: vec!["Hammerspoon".to_string()],
-            cpu_flag_percent: 300.0,
+            cpu_flag_percent: 250.0,
             cpu_flag_seconds: 60,
         }
     }

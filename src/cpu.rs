@@ -547,7 +547,7 @@ mod tests {
         let c: crate::config::Config = toml::from_str("[enforcer]\ncpu_flag_percent = 250\ncpu_flag_seconds = 30\n").unwrap();
         assert_eq!((c.enforcer.cpu_flag_percent, c.enforcer.cpu_flag_seconds), (250.0, 30));
         let c: crate::config::Config = toml::from_str("").unwrap();
-        assert_eq!((c.enforcer.cpu_flag_percent, c.enforcer.cpu_flag_seconds), (300.0, 60));
+        assert_eq!((c.enforcer.cpu_flag_percent, c.enforcer.cpu_flag_seconds), (250.0, 60));
     }
 
     // The two assumptions about macOS, checked on macOS. Each costs well under a second of one core.

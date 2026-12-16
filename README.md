@@ -53,7 +53,7 @@ and no early killer, the 16 GB is shared with the GPU, and swap lives on a nearl
 
 ## CPU flag: a session keeping several cores busy (since 2026-12-16)
 
-When the programs a Claude Code session started use three cores or more between them for 60 seconds in a row, the
+When the programs a Claude Code session started use two and a half cores or more between them for 60 seconds in a row, the
 watcher says so once, by overlay and voice on the Mac (the channel of the 3 GB warning above), naming the session's
 title and folder, how many cores, for how long and the busiest programs. It only flags: nothing is paused, nothing is
 stopped, nothing goes to the phone. It says it again only after that session has dropped below the line and then held
@@ -70,8 +70,10 @@ command's text) does not. How it counts, every 5 seconds:
 - programs announced in advance (`/tmp/claude-hardware-busy/`, as for the 3 GB warning) are left out, since they already
   show a notice.
 
-Both numbers are under `[enforcer]` in the config file: `cpu_flag_percent` (300; 100 is one core) and
-`cpu_flag_seconds` (60). The code and its tests are in `src/cpu.rs`.
+Both numbers are under `[enforcer]` in the config file: `cpu_flag_percent` (250; 100 is one core) and
+`cpu_flag_seconds` (60). The line is under three cores because a busy Mac squeezes a runaway load: in the live test of
+2026-12-16 four spinning programs got three cores between them, and a line at three did not fire. The code and its
+tests are in `src/cpu.rs`.
 
 ## Configuration
 Config file location: `~/.config/system-sentinel/config.toml`

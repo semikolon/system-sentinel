@@ -58,7 +58,7 @@ idle_threshold_minutes = 10
 [enforcer]
 # Flag (never pause or stop) a Claude Code session whose programs use this much CPU
 # together, for this many seconds in a row. 100 is one core.
-cpu_flag_percent = 300
+cpu_flag_percent = 250
 cpu_flag_seconds = 60
 
 [notification]
