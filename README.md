@@ -57,8 +57,8 @@ and no early killer, the 16 GB is shared with the GPU, and swap lives on a nearl
 When the programs a Claude Code session started use two and a half cores or more between them for 60 seconds in a row, the
 watcher says so once, by overlay and voice on the Mac (the channel of the 3 GB warning above), naming the session's
 title and folder, how many cores, for how long and the busiest programs. It only flags: nothing is paused, nothing is
-stopped, nothing goes to the phone. It says it again only after that session has dropped below the line and then held
-it for another 60 seconds.
+stopped, nothing goes to the phone. It says it again only after that session's programs have stayed under the line for
+15 minutes, so a long job that dips between its stages is flagged once.
 
 It reads what runs, so it catches a load started from inside a script, which the `heavy-job-guard` hook (it reads the
 command's text) does not. How it counts, every 5 seconds:

@@ -113,6 +113,10 @@ impl Flag {
 /// reading that stalled it catches up with readings milliseconds apart, and those measure nothing.
 const MIN_GAP_NS: u64 = 2_000_000_000;
 
+/// How long a flagged session's programs must stay under the line before it can be flagged again. A long job dips
+/// between its stages, and each dip would otherwise bring the same notice back.
+const QUIET_NS: u64 = 15 * 60 * 1_000_000_000;
+
 /// A process as it was at the last reading, and the session it counted for.
 struct Seen {
     times: Times,
@@ -120,10 +124,11 @@ struct Seen {
     session: i32,
 }
 
-/// One unbroken stretch at or above the line.
+/// A stretch at or above the line: unbroken until it is flagged, and after that until a quiet quarter of an hour.
 struct Episode {
     since: u64,
     flagged: bool,
+    under_since: Option<u64>,
     /// Program name -> CPU nanoseconds in this stretch, and the pids that were busy.
     programs: HashMap<String, (u64, HashSet<i32>)>,
 }
@@ -245,10 +250,16 @@ impl CpuWatch {
             let programs = used.remove(pid).unwrap_or_default();
             let total: u64 = programs.values().map(|(ns, _)| ns).sum();
             if (total as f64) < self.line * dt as f64 {
-                self.episodes.remove(pid);
+                if let Some(ep) = self.episodes.get_mut(pid) {
+                    let over = !ep.flagged || now - *ep.under_since.get_or_insert(last) >= QUIET_NS;
+                    if over {
+                        self.episodes.remove(pid);
+                    }
+                }
                 continue;
             }
-            let ep = self.episodes.entry(*pid).or_insert_with(|| Episode { since: last, flagged: false, programs: HashMap::new() });
+            let ep = self.episodes.entry(*pid).or_insert_with(|| Episode { since: last, flagged: false, under_since: None, programs: HashMap::new() });
+            ep.under_since = None;
             if ep.flagged {
                 continue;
             }
@@ -405,11 +416,23 @@ mod tests {
     }
 
     #[test]
-    fn comes_back_after_dropping_and_rising_again() {
+    fn a_long_job_that_dips_between_its_stages_is_flagged_once() {
+        // 2026-12-17: one night benchmark was flagged four times, with voice, between 01:27 and 01:46.
         let mut m = Mac::new();
         let busy = m.loops(4);
         assert_eq!(m.run(120, &busy).len(), 1);
         assert!(m.run(30, &[]).is_empty());
+        assert!(m.run(120, &busy).is_empty());
+        assert!(m.run(780, &[]).is_empty());
+        assert!(m.run(120, &busy).is_empty());
+    }
+
+    #[test]
+    fn comes_back_after_a_quarter_of_an_hour_under_the_line() {
+        let mut m = Mac::new();
+        let busy = m.loops(4);
+        assert_eq!(m.run(120, &busy).len(), 1);
+        assert!(m.run(900, &[]).is_empty());
         assert_eq!(m.run(60, &busy).len(), 1);
     }
 
