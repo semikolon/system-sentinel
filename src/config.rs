@@ -137,6 +137,10 @@ pub struct DetectionConfig {
     pub persistent_breach_threshold: u32,
     #[serde(default = "default_idle_threshold_minutes")]
     pub idle_threshold_minutes: u64,
+    /// Warn on memory %, swap % and GB-per-hour growth. Off: on macOS they go off with plenty of room left; the
+    /// enforcer's running-out-of-room alarm replaces them.
+    #[serde(default)]
+    pub level_alerts: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -211,6 +215,7 @@ impl Default for DetectionConfig {
             notification_cooldown_minutes: default_notification_cooldown_minutes(),
             persistent_breach_threshold: default_persistent_breach_threshold(),
             idle_threshold_minutes: default_idle_threshold_minutes(),
+            level_alerts: false,
         }
     }
 }

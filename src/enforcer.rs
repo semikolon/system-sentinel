@@ -34,12 +34,48 @@ pub struct Sample {
 
 const GB: u64 = 1 << 30;
 
+/// Under this, a full disk is an emergency by itself. Between this and `min_disk_gb` it takes a second sign (memory
+/// short, or swap growing): this Mac has sat under 10 GB for days at a time with nothing wrong.
+const DISK_ALONE_GB: u64 = 5;
+const DISK_LOW_FREE_PCT: u32 = 30;
+
+// The alarm that is worth interrupting him for: not that a job is big, but that the Mac will soon be out of room.
+// Room is free memory plus free disk, since swap files grow on that disk; both panics here came when neither was left.
+const ROOM_WINDOW_S: u64 = 330;
+const ROOM_MIN_HISTORY_S: u64 = 240;
+const ROOM_MIN_LOSS_GB_PER_MIN: f64 = 1.0;
+const ROOM_ALARM_MINUTES: f64 = 10.0;
+const ROOM_RESERVE_GB: f64 = 2.0;
+const ROOM_ALARM_EVERY_S: u64 = 30 * 60;
+
+/// Minutes until memory and disk are used up at the pace of the last five minutes, when that is under
+/// `ROOM_ALARM_MINUTES`. `history` is oldest first, at most `ROOM_WINDOW_S` long, and ends with the newest sample.
+pub fn running_out(history: &[Sample], ram_gb: f64) -> Option<f64> {
+    let (first, now) = (history.first()?, history.last()?);
+    let secs = now.t.saturating_sub(first.t);
+    if !(ROOM_MIN_HISTORY_S..=ROOM_WINDOW_S).contains(&secs) {
+        return None;
+    }
+    let room = |s: &Sample| s.free_pct as f64 / 100.0 * ram_gb + (s.disk_free as f64 / GB as f64 - ROOM_RESERVE_GB).max(0.0);
+    let per_min = (room(first) - room(now)) * 60.0 / secs as f64;
+    // A download fills the disk without touching memory, and is not this.
+    let eating = now.swap_used > first.swap_used + GB / 2 || first.free_pct > now.free_pct + 5;
+    if per_min < ROOM_MIN_LOSS_GB_PER_MIN || !eating {
+        return None;
+    }
+    Some(room(now) / per_min).filter(|left| *left < ROOM_ALARM_MINUTES)
+}
+
 /// Why the Mac is critically short, or None. `recent` is oldest first and ends with the newest sample.
 pub fn decide(recent: &[Sample], cfg: &EnforcerConfig) -> Option<String> {
     let now = *recent.last()?;
     let prev = recent.len().checked_sub(2).map(|i| recent[i]);
     if now.disk_free < cfg.min_disk_gb * GB {
-        return Some(format!("disk has {:.1} GB free (swap needs room; at 99 % full this Mac panicked)", now.disk_free as f64 / GB as f64));
+        let oldest = recent.iter().find(|s| now.t.saturating_sub(s.t) <= cfg.swap_window_seconds);
+        let swapping = oldest.map_or(false, |o| now.swap_used > o.swap_used + GB);
+        if now.disk_free < DISK_ALONE_GB * GB || now.free_pct < DISK_LOW_FREE_PCT || swapping {
+            return Some(format!("disk has {:.1} GB free with memory {}% free (swap needs room; at 99 % full this Mac panicked)", now.disk_free as f64 / GB as f64, now.free_pct));
+        }
     }
     if let Some(p) = prev {
         if now.level >= 4 && p.level >= 4 {
@@ -437,6 +473,9 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let sessions = home.join(".claude/sessions");
     let start = Instant::now();
     let mut recent: VecDeque<Sample> = VecDeque::new();
+    let mut room: VecDeque<Sample> = VecDeque::new();
+    let mut last_room_alarm: Option<Instant> = None;
+    let ram_gb = run("/usr/sbin/sysctl", &["-n", "hw.memsize"]).trim().parse::<f64>().map_or(16.0, |b| b / GIB);
     let mut watches: HashMap<i32, Watch> = HashMap::new();
     let mut pending: Option<(Vec<i32>, Instant)> = None;
     let mut last_silent_alert: Option<Instant> = None;
@@ -465,6 +504,10 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         while recent.len() > 2 && s.t.saturating_sub(recent.front().unwrap().t) > cfg.swap_window_seconds {
             recent.pop_front();
         }
+        room.push_back(s);
+        while room.len() > 1 && s.t.saturating_sub(room.front().unwrap().t) > ROOM_WINDOW_S {
+            room.pop_front();
+        }
         if last_log.elapsed().as_secs() >= cfg.log_every_seconds {
             info!("Enforcer reading: level {} · memory {}% free · swap {} · disk {} free", s.level, s.free_pct, gb(s.swap_used), gb(s.disk_free));
             last_log = Instant::now();
@@ -484,6 +527,19 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
 
         let all = procs::list(uid);
         let map = procs::by_pid(&all);
+        if drill.is_none() && last_room_alarm.map_or(true, |i| i.elapsed() >= Duration::from_secs(ROOM_ALARM_EVERY_S)) {
+            if let Some(left) = running_out(room.make_contiguous(), ram_gb) {
+                last_room_alarm = Some(Instant::now());
+                let mut top: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid).collect();
+                top.sort_by(|a, b| b.footprint.cmp(&a.footprint));
+                let names: Vec<String> = top.iter().take(3).map(|p| format!("{} {:.1} GB", p.name(), p.footprint as f64 / GIB)).collect();
+                let minutes = left.ceil().max(1.0);
+                let body = format!("At this pace memory and disk run out in about {:.0} min (memory {}% free, disk {} free). Largest: {}", minutes, s.free_pct, gb(s.disk_free), names.join(", "));
+                warn!("Enforcer: running out of room: {}", body);
+                mark_attention(&format!("running out of room: {}", body));
+                ctx.notify(AlertLevel::Critical, true, "Mac running out of room", &body, &format!("Your Mac will run out of memory in about {:.0} minutes at this pace.", minutes));
+            }
+        }
         if drill.is_none() {
             keep.check(&all, t, |app| ctx.notify(AlertLevel::Warning, false, "App restarted", &format!("{} had stopped; started it again", app), &format!("{} had stopped, so I started it again.", app)));
         }
@@ -533,13 +589,10 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
             };
 
             if fp >= warn_gb && rate > 0.2 && !w.warned {
+                // Logged and not announced: most jobs that cross this line finish with room to spare. A job is announced
+                // when it is paused, and the Mac when it is running out of room.
                 w.warned = true;
-                let what = if k == Kind::Job { format!("I pause it at {:.0} GB", ceiling) } else { "a session process; I stop it only if the Mac runs critically short".into() };
                 warn!("Enforcer: {} (pid {}) {:.1} GB, +{:.1} GB/min, {}, {}", p.name(), p.pid, fp, rate, from, tag);
-                if plan.is_none() {
-                    // An announced job is already on his screen; only an unannounced one is worth a second notice.
-                    ctx.notify(AlertLevel::Warning, false, "Memory: unannounced job growing", &format!("{} {:.1} GB, +{:.1} GB/min, {}, {}; {}", p.name(), fp, rate, from, tag, what), &format!("A job nobody announced is growing fast: {} holds {:.0} gigabytes.", p.name(), fp));
-                }
             }
             let own_budget = under_memcap(p.pid, &map) || plan.map_or(false, |(_, by)| by == "memcap");
             let why = if k == Kind::Job && !own_budget { why_pause(fp, ceiling, w.paused_at, p.stopped, still_growing(&w.samples), s.free_pct) } else { None };
@@ -650,8 +703,35 @@ mod tests {
     }
 
     #[test]
-    fn low_disk_acts_at_once() {
-        assert!(decide(&[s(0, 1, 60, 9.0, 8.0)], &cfg()).unwrap().contains("disk"));
+    fn a_low_disk_stops_a_job_only_with_a_second_sign() {
+        assert_eq!(decide(&[s(0, 1, 60, 9.0, 8.0)], &cfg()), None);
+        assert!(decide(&[s(0, 1, 25, 9.0, 8.0)], &cfg()).unwrap().contains("disk"));
+        assert!(decide(&[s(0, 1, 60, 9.0, 8.5), s(60, 1, 58, 10.5, 8.0)], &cfg()).unwrap().contains("disk"));
+        assert!(decide(&[s(0, 1, 60, 9.0, 4.0)], &cfg()).unwrap().contains("disk"));
+    }
+
+    // Readings from the sentinel log, five minutes apart.
+    #[test]
+    fn the_crash_night_sets_off_the_alarm() {
+        let left = running_out(&[s(0, 2, 34, 9.3, 15.7), s(311, 4, 14, 20.9, 3.7)], 16.0).unwrap();
+        assert!(left < 2.0, "{left}");
+    }
+
+    #[test]
+    fn a_big_job_with_room_to_spare_sets_off_nothing() {
+        // 13 December, while a job grew past 3 GB and then finished.
+        assert_eq!(running_out(&[s(0, 2, 46, 10.6, 16.4), s(305, 2, 39, 11.9, 15.3)], 16.0), None);
+        assert_eq!(running_out(&[s(0, 2, 39, 11.9, 15.3), s(305, 1, 55, 12.7, 14.3)], 16.0), None);
+    }
+
+    #[test]
+    fn a_download_filling_the_disk_is_not_running_out() {
+        assert_eq!(running_out(&[s(0, 1, 40, 9.0, 20.0), s(300, 1, 40, 9.0, 8.0)], 16.0), None);
+    }
+
+    #[test]
+    fn a_minute_of_history_is_too_little_to_call_it() {
+        assert_eq!(running_out(&[s(0, 2, 45, 9.0, 15.0), s(60, 2, 20, 12.0, 11.0)], 16.0), None);
     }
 
     #[test]

@@ -5,8 +5,8 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
 - **Intelligent Monitoring (IQ Upgrade)**:
     - **Damping**: Ignores transient spikes; alerts only fire after 3 consecutive breaches.
     - **Hysteresis**: Prevents alert "flapping" by using recovery margins.
-    - **Cross-Metric Correlation**: Mutes growth alerts unless the system is actually under memory or swap pressure.
-    - **Correlated Swap Alerting**: Suppresses swap alerts if RAM usage is low (opportunistic swap).
+    - **No warnings on memory %, swap % or GB per hour** by default: on macOS they go off with plenty of room left. The
+      enforcer warns when the Mac is actually running out (below). `level_alerts = true` under `[detection]` brings them back.
 - **Auditory Awareness**:
     - **Narration**: Integrated with `tts_daemon` for brief, spoken status updates via Unix socket.
     - **Sound Hints**: Distinct auditory signals for Warning vs. Critical states (Ominous vs. Subtle).
@@ -14,7 +14,7 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
     - **Idle Suppression**: Detects user idle via macOS HIDIdleTime; suppresses narrations when user is away. Fresh alert fires naturally on return if conditions still warrant it.
 - **Auto-Discovery**: Automatically groups and tracks memory for process families (Ghostty, Electron, etc.).
 
-## Enforcer: warns about, pauses and stops runaway jobs (since 2026-11-11; any job since 2026-12-11)
+## Enforcer: pauses and stops runaway jobs, and says when the Mac is running out of room
 
 Every 5 seconds it reads every process in-process (libproc: parent, owner, executable path, footprint; never full
 command lines in logs or pushes) and sorts each of his into a kind: **protected** (programs under `/Applications`,
@@ -23,12 +23,13 @@ matched against path and arguments), **session process** (`claude`, a terminal s
 `~/.local/share/claude/versions/<version>`, `codex`) or **job** (everything else of his:
 whatever a session, a terminal or an agent started). Then:
 
-- a job past 3 GB and growing is announced once, by overlay and voice on the Mac, naming the Claude session that
-  started it (from `~/.claude/sessions/<pid>.json`), unless a session announced it in advance: a process under an entry in
-  `/tmp/claude-hardware-busy/` (written by `hw-busy` and `memcap`, `~/.claude/hooks/hardware_busy.py`) is a planned job,
-  already on his screen, so it gets no second notice; every warning and pause says *planned: <what>* or *not announced in
-  advance* (his words 2026-12-15: "also when something is using the GPU or CPU or memory intensely and it's planned, I
-  should be made aware always");
+- **running out of room** is the one warning about memory: if free memory plus free disk (where swap grows) has been
+  shrinking by 1 GB a minute or more over the last five minutes, with memory being eaten, and at that pace less than
+  10 minutes remain, it says so on the Mac and the phone, with the three largest programs. At most every half hour;
+- a job past 3 GB and growing is written to the log with the Claude session that started it (from
+  `~/.claude/sessions/<pid>.json`) and nothing is said: most such jobs finish with room to spare. A process under an entry
+  in `/tmp/claude-hardware-busy/` (written by `hw-busy` and `memcap`, `~/.claude/hooks/hardware_busy.py`) is a planned
+  job; every log line and pause says *planned: <what>* or *not announced in advance*;
 - a job past 6 GB is paused (SIGSTOP, with its children) if it is still growing, if less than a quarter of the memory is
   free, or if it has reached 10 GB; one that has settled between 6 and 10 GB with memory to spare is left to work. A
   resumed job is paused again if it grows another 2 GB. A job under `memcap` (found by name, or by an announcement with
@@ -39,12 +40,13 @@ whatever a session, a terminal or an agent started). Then:
   only the shell: otherwise the session could not read anything until the command timed out. The job stays frozen with
   its work intact, so the session can overrule the pause;
 - when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
-  under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
+  under 5 GB free, disk under 10 GB free while memory is under 30 % free or swap is growing, or swap grown by more than
+  3 GB in two minutes while memory is under 20 % free), the largest job of
   1 GB or more is stopped (SIGTERM and SIGCONT, then SIGKILL after five seconds, with its children); a session process
   of 4 GB or more only when no job qualifies; apps never. With nothing it may stop it says so, at most every 5 minutes,
   with the three largest holders.
 
-Only a job stopped at critical, or critical with nothing it may stop, also goes to his phone (ntfy); everything else
+Only running out of room, a job stopped at critical, or critical with nothing it may stop, also goes to his phone (ntfy); everything else
 stays on the Mac (his ruling 2026-12-11). A pause, a stop, or critical with nothing to stop also leaves
 `~/.local/state/system-sentinel/attention.json`, and the status pill (`~/.hammerspoon/status_pill.lua`) draws an amber ring
 around its dot until he clicks it, which shows the text and removes the file. Notices go out from a thread of their own, so a slow notifier never stalls the readings. It also restarts
@@ -60,7 +62,7 @@ and no early killer, the 16 GB is shared with the GPU, and swap lives on a nearl
 ## CPU flag: a session keeping several cores busy (since 2026-12-16)
 
 When the programs a Claude Code session started use two and a half cores or more between them for 60 seconds in a row, the
-watcher says so once, by overlay and voice on the Mac (the channel of the 3 GB warning above), naming the session's
+watcher says so once, by overlay and voice on the Mac, naming the session's
 title and folder, how many cores, for how long and the busiest programs. It only flags: nothing is paused, nothing is
 stopped, nothing goes to the phone. It says it again only after that session's programs have stayed under the line for
 15 minutes, so a long job that dips between its stages is flagged once.
@@ -75,7 +77,7 @@ command's text) does not. How it counts, every 5 seconds:
   its environment (`CLAUDE_PID`, which Claude Code sets for every command; macOS hides the environment of its own
   programs, so a left-behind `/bin/sh` loop is not seen); the Claude Code process itself is left out;
 - a program that starts and exits between two readings counts through the parent that waits for it;
-- programs announced in advance (`/tmp/claude-hardware-busy/`, as for the 3 GB warning) are left out, since they already
+- programs announced in advance (`/tmp/claude-hardware-busy/`) are left out, since they already
   show a notice.
 
 Both numbers are under `[enforcer]` in the config file: `cpu_flag_percent` (250; 100 is one core) and

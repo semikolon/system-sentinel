@@ -80,23 +80,14 @@ impl AnomalyDetector {
     pub fn check(&mut self, metrics: &SystemMetrics) -> Option<Anomaly> {
         let mut anomalies_raw: Vec<Anomaly> = Vec::new();
 
-        // Check memory percentage
-        if let Some(a) = self.check_memory_percent(metrics) {
-            anomalies_raw.push(a);
-        }
-
-        // Check swap percentage
-        if let Some(a) = self.check_swap_percent(metrics) {
-            anomalies_raw.push(a);
+        if self.config.detection.level_alerts {
+            anomalies_raw.extend(self.check_memory_percent(metrics));
+            anomalies_raw.extend(self.check_swap_percent(metrics));
+            anomalies_raw.extend(self.check_memory_growth_rate(metrics));
         }
 
         // Check load average
         if let Some(a) = self.check_load_average(metrics) {
-            anomalies_raw.push(a);
-        }
-
-        // Check memory growth rate
-        if let Some(a) = self.check_memory_growth_rate(metrics) {
             anomalies_raw.push(a);
         }
 
@@ -528,6 +519,7 @@ mod tests {
     #[test]
     fn test_damping() {
         let mut config = Config::default();
+        config.detection.level_alerts = true;
         config.detection.persistent_breach_threshold = 3;
         config.thresholds.memory_critical = 90.0;
         
@@ -550,6 +542,7 @@ mod tests {
     #[test]
     fn test_hysteresis() {
         let mut config = Config::default();
+        config.detection.level_alerts = true;
         config.detection.persistent_breach_threshold = 1;
         config.detection.notification_cooldown_minutes = 0; // Disable cooldown for test
         config.thresholds.memory_warning = 80.0;
@@ -575,6 +568,7 @@ mod tests {
     #[test]
     fn test_inhibition() {
         let mut config = Config::default();
+        config.detection.level_alerts = true;
         config.detection.persistent_breach_threshold = 1;
         config.detection.notification_cooldown_minutes = 0;
         config.thresholds.memory_warning = 80.0;
@@ -591,8 +585,17 @@ mod tests {
     }
 
     #[test]
+    fn full_memory_and_full_swap_say_nothing_by_default() {
+        let mut config = Config::default();
+        config.detection.persistent_breach_threshold = 1;
+        let mut detector = AnomalyDetector::new(&config);
+        assert!(detector.check(&mock_metrics(99.0, 99.0, Some(50.0))).is_none());
+    }
+
+    #[test]
     fn test_swap_correlation() {
         let mut config = Config::default();
+        config.detection.level_alerts = true;
         config.detection.persistent_breach_threshold = 1;
         config.detection.notification_cooldown_minutes = 0;
         config.thresholds.swap_warning = 80.0;
