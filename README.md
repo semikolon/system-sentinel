@@ -16,16 +16,18 @@ A low-overhead, Rust-native system health monitor for macOS. It watches your sys
 
 ## Enforcer: pauses and stops runaway jobs, and says when the Mac is running out of room
 
-Every 5 seconds it reads every process in-process (libproc: parent, owner, executable path, footprint; never full
+Every 5 seconds it reads the Mac's memory, swap and disk from the kernel and every process in-process, without starting
+any program, since starting one hangs when memory is gone (libproc: parent, owner, executable path, footprint; never full
 command lines in logs or pushes) and sorts each of his into a kind: **protected** (programs under `/Applications`,
 `~/Applications`, `/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`, `/Library/Apple`; other users'; `never_kill_patterns`,
 matched against path and arguments), **session process** (`claude`, a terminal session's
 `~/.local/share/claude/versions/<version>`, `codex`) or **job** (everything else of his:
 whatever a session, a terminal or an agent started). Then:
 
-- **running out of room** is the one warning about memory: if free memory plus free disk (where swap grows) has been
-  shrinking by 1 GB a minute or more over the last five minutes, with memory being eaten, and at that pace less than
-  10 minutes remain, it says so on the Mac and the phone, with the three largest programs. At most every half hour;
+- **on the way to a crash** is the one warning about memory. It comes when free memory plus free disk (where swap grows)
+  has been shrinking by 1 GB a minute or more over the last five minutes, with memory being eaten, and at that pace less
+  than 10 minutes remain; or when 65 % of the kernel's slots for compressed memory are taken (at 100 % macOS panics,
+  however much disk is free). On the Mac and the phone, with the three largest programs, at most every half hour;
 - a job past 3 GB and growing is written to the log with the Claude session that started it (from
   `~/.claude/sessions/<pid>.json`) and nothing is said: most such jobs finish with room to spare. A process under an entry
   in `/tmp/claude-hardware-busy/` (written by `hw-busy` and `memcap`, `~/.claude/hooks/hardware_busy.py`) is a planned
@@ -39,7 +41,8 @@ whatever a session, a terminal or an agent started). Then:
   children frozen). If one of the session's commands is waiting for the job, the watcher ends that command's shell, and
   only the shell: otherwise the session could not read anything until the command timed out. The job stays frozen with
   its work intact, so the session can overrule the pause;
-- when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
+- when the Mac is critically short (kernel memory pressure critical twice in a row, 85 % of the compressor's slots taken
+  twice, memory under 10 % free twice, disk
   under 5 GB free, disk under 10 GB free while memory is under 30 % free or swap is growing, or swap grown by more than
   3 GB in two minutes while memory is under 20 % free), the largest job of
   1 GB or more is stopped (SIGTERM and SIGCONT, then SIGKILL after five seconds, with its children); a session process

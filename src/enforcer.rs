@@ -22,17 +22,24 @@ use crate::notifier::Notifier;
 pub struct Sample {
     /// kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
     pub level: u32,
-    /// memory_pressure -Q "System-wide memory free percentage"
+    /// kern.memorystatus_level, the "System-wide memory free percentage" of memory_pressure -Q
     pub free_pct: u32,
     /// swap in use, bytes
     pub swap_used: u64,
     /// free bytes on the data volume (swap files live there)
     pub disk_free: u64,
+    /// percent of the kernel's slots for compressed memory (vm.compressor.segment) in use; at 100 it panics
+    pub slots_pct: u32,
     /// seconds since the enforcer started, for the swap-growth window
     pub t: u64,
 }
 
 const GB: u64 = 1 << 30;
+
+/// The kernel keeps compressed memory in a fixed number of slots and panics when they are all taken, however much disk
+/// is free (this Mac's panic log of 11 December: "100% of segments limit (BAD)"). Free memory and free disk don't show it.
+const SLOTS_WARN_PCT: u32 = 65;
+const SLOTS_STOP_PCT: u32 = 85;
 
 /// Under this, a full disk is an emergency by itself. Between this and `min_disk_gb` it takes a second sign (memory
 /// short, or swap growing): this Mac has sat under 10 GB for days at a time with nothing wrong.
@@ -66,6 +73,25 @@ pub fn running_out(history: &[Sample], ram_gb: f64) -> Option<f64> {
     Some(room(now) / per_min).filter(|left| *left < ROOM_ALARM_MINUTES)
 }
 
+/// What to tell him when the Mac is on its way to a panic, as (notice, spoken), or None.
+pub fn room_warning(history: &[Sample], ram_gb: f64) -> Option<(String, String)> {
+    let now = history.last()?;
+    if let Some(left) = running_out(history, ram_gb) {
+        let minutes = left.ceil().max(1.0);
+        return Some((
+            format!("At this pace memory and disk run out in about {:.0} min (memory {}% free, disk {:.1} GB free)", minutes, now.free_pct, now.disk_free as f64 / GB as f64),
+            format!("Your Mac will run out of memory in about {:.0} minutes at this pace.", minutes),
+        ));
+    }
+    if now.slots_pct >= SLOTS_WARN_PCT {
+        return Some((
+            format!("{}% of the slots for compressed memory are used; at 100% the Mac crashes, even with disk free. Close big apps, or restart", now.slots_pct),
+            format!("Your Mac has used {} percent of its slots for compressed memory. At a hundred it crashes.", now.slots_pct),
+        ));
+    }
+    None
+}
+
 /// Why the Mac is critically short, or None. `recent` is oldest first and ends with the newest sample.
 pub fn decide(recent: &[Sample], cfg: &EnforcerConfig) -> Option<String> {
     let now = *recent.last()?;
@@ -78,6 +104,9 @@ pub fn decide(recent: &[Sample], cfg: &EnforcerConfig) -> Option<String> {
         }
     }
     if let Some(p) = prev {
+        if now.slots_pct >= SLOTS_STOP_PCT && p.slots_pct >= SLOTS_STOP_PCT {
+            return Some(format!("{}% of the slots for compressed memory are used (at 100% the Mac panics, with or without free disk)", now.slots_pct));
+        }
         if now.level >= 4 && p.level >= 4 {
             return Some(format!("kernel memory pressure critical twice in a row, memory {}% free", now.free_pct));
         }
@@ -100,50 +129,66 @@ pub fn decide(recent: &[Sample], cfg: &EnforcerConfig) -> Option<String> {
 
 // --- reading the Mac ---------------------------------------------------------------------------
 
-fn run(cmd: &str, args: &[&str]) -> String {
-    Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+// Read from the kernel directly, never by running a program: when memory is gone, starting a program is among the
+// first things to hang. On 11 December the watcher, which then ran sysctl, memory_pressure and df for every reading,
+// wrote nothing for the last five and a half minutes before the panic.
+
+fn sysctl_into<T>(name: &str, out: &mut T) -> Option<usize> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut len = std::mem::size_of::<T>();
+    let rc = unsafe { libc::sysctlbyname(name.as_ptr(), out as *mut T as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) };
+    (rc == 0).then_some(len)
 }
 
-pub fn parse_free_pct(s: &str) -> Option<u32> {
-    let i = s.find("free percentage:")?;
-    s[i + 16..].trim().trim_end_matches(|c: char| !c.is_ascii_digit()).split('%').next()?.trim().parse().ok()
+/// An integer sysctl, whichever width the kernel gives it.
+fn sysctl_int(name: &str) -> Option<u64> {
+    let mut v: u64 = 0;
+    match sysctl_into(name, &mut v)? {
+        4 => Some(v & 0xffff_ffff),
+        8 => Some(v),
+        _ => None,
+    }
 }
 
-pub fn parse_swap_used(s: &str) -> Option<u64> {
-    let i = s.find("used = ")?;
-    let rest = &s[i + 7..];
-    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let unit = rest[num.len()..].chars().next()?;
-    let v: f64 = num.parse().ok()?;
-    let mult = match unit { 'K' => 1024.0, 'M' => 1024.0 * 1024.0, 'G' => GB as f64, _ => 1.0 };
-    Some((v * mult) as u64)
+fn swap_used_bytes() -> Option<u64> {
+    let mut x: libc::xsw_usage = unsafe { std::mem::zeroed() };
+    sysctl_into("vm.swapusage", &mut x)?;
+    Some(x.xsu_used)
 }
 
-pub fn parse_df_avail(s: &str) -> Option<u64> {
-    let line = s.lines().nth(1)?;
-    let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
-    Some(kb * 1024)
+fn disk_free_bytes() -> Option<u64> {
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c"/System/Volumes/Data".as_ptr(), &mut s) };
+    (rc == 0).then(|| s.f_bavail * s.f_bsize as u64)
+}
+
+fn ram_gb() -> f64 {
+    sysctl_int("hw.memsize").map_or(16.0, |b| b as f64 / GB as f64)
 }
 
 static READ_FAILED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn sample(t: u64) -> Sample {
-    let level = run("/usr/sbin/sysctl", &["-n", "kern.memorystatus_vm_pressure_level"]).trim().parse().ok();
-    let free_pct = parse_free_pct(&run("/usr/bin/memory_pressure", &["-Q"]));
-    let swap_used = parse_swap_used(&run("/usr/sbin/sysctl", &["-n", "vm.swapusage"]));
-    let disk_free = parse_df_avail(&run("/bin/df", &["-k", "/System/Volumes/Data"]));
-    // A reading that fails would make the enforcer blind while looking calm (2026-11-11: launchd's PATH lacked
-    // /usr/sbin, so swap read as zero). Say so once, loudly.
-    if (level.is_none() || free_pct.is_none() || swap_used.is_none() || disk_free.is_none())
+    let level = sysctl_int("kern.memorystatus_vm_pressure_level");
+    let free_pct = sysctl_int("kern.memorystatus_level");
+    let swap_used = swap_used_bytes();
+    let disk_free = disk_free_bytes();
+    let slots = match (sysctl_int("vm.compressor.segment.total"), sysctl_int("vm.compressor.segment.limit")) {
+        (Some(used), Some(limit)) if limit > 0 => Some((used * 100 / limit) as u32),
+        _ => None,
+    };
+    // A reading that fails would make the enforcer blind while looking calm. Say so once, loudly.
+    if (level.is_none() || free_pct.is_none() || swap_used.is_none() || disk_free.is_none() || slots.is_none())
         && !READ_FAILED_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        error!("Enforcer cannot read the Mac: level {:?}, free {:?}, swap {:?}, disk {:?}", level, free_pct, swap_used, disk_free);
+        error!("Enforcer cannot read the Mac: level {:?}, free {:?}, swap {:?}, disk {:?}, slots {:?}", level, free_pct, swap_used, disk_free, slots);
     }
     Sample {
-        level: level.unwrap_or(1),
-        free_pct: free_pct.unwrap_or(100),
+        level: level.unwrap_or(1) as u32,
+        free_pct: free_pct.unwrap_or(100) as u32,
         swap_used: swap_used.unwrap_or(0),
         disk_free: disk_free.unwrap_or(u64::MAX),
+        slots_pct: slots.unwrap_or(0),
         t,
     }
 }
@@ -475,7 +520,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let mut recent: VecDeque<Sample> = VecDeque::new();
     let mut room: VecDeque<Sample> = VecDeque::new();
     let mut last_room_alarm: Option<Instant> = None;
-    let ram_gb = run("/usr/sbin/sysctl", &["-n", "hw.memsize"]).trim().parse::<f64>().map_or(16.0, |b| b / GIB);
+    let ram_gb = ram_gb();
     let mut watches: HashMap<i32, Watch> = HashMap::new();
     let mut pending: Option<(Vec<i32>, Instant)> = None;
     let mut last_silent_alert: Option<Instant> = None;
@@ -484,7 +529,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let mut cpu_watch = crate::cpu::CpuWatch::new(cfg.cpu_flag_percent, cfg.cpu_flag_seconds);
     let (warn_gb, ceiling_gb) = if drill.is_some() { (0.5, 1.0) } else { (cfg.warn_gb, cfg.ceiling_gb) };
     info!(
-        "Enforcer armed: every {}s; speaks up when memory and disk have under 10 min left at the current pace, logs a job past {:.1} GB and growing, pauses one past {:.1} GB that is still growing, flags a session whose programs use {:.0} % CPU for {}s; at critical (memory <{}% free twice, pressure critical twice, disk <5 GB or <{} GB with a second sign, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
+        "Enforcer armed: every {}s; speaks up when memory and disk have under 10 min left at the current pace, logs a job past {:.1} GB and growing, pauses one past {:.1} GB that is still growing, flags a session whose programs use {:.0} % CPU for {}s; at critical (memory <{}% free twice, pressure critical twice, compressor slots 85 % used twice, disk <5 GB or <{} GB with a second sign, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
         cfg.interval_seconds, warn_gb, ceiling_gb, cfg.cpu_flag_percent, cfg.cpu_flag_seconds, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
         cfg.swap_window_seconds, if cfg.dry_run { " (dry run)" } else { "" }, if drill.is_some() { " (DRILL)" } else { "" }
     );
@@ -509,7 +554,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
             room.pop_front();
         }
         if last_log.elapsed().as_secs() >= cfg.log_every_seconds {
-            info!("Enforcer reading: level {} · memory {}% free · swap {} · disk {} free", s.level, s.free_pct, gb(s.swap_used), gb(s.disk_free));
+            info!("Enforcer reading: level {} · memory {}% free · swap {} · disk {} free · compressor slots {}% used", s.level, s.free_pct, gb(s.swap_used), gb(s.disk_free), s.slots_pct);
             last_log = Instant::now();
         }
         // A job asked to stop five seconds ago that is still running gets SIGKILL.
@@ -528,16 +573,15 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
         let all = procs::list(uid);
         let map = procs::by_pid(&all);
         if drill.is_none() && last_room_alarm.map_or(true, |i| i.elapsed() >= Duration::from_secs(ROOM_ALARM_EVERY_S)) {
-            if let Some(left) = running_out(room.make_contiguous(), ram_gb) {
+            if let Some((what, spoken)) = room_warning(room.make_contiguous(), ram_gb) {
                 last_room_alarm = Some(Instant::now());
                 let mut top: Vec<&ProcInfo> = all.iter().filter(|p| p.uid == uid).collect();
                 top.sort_by(|a, b| b.footprint.cmp(&a.footprint));
                 let names: Vec<String> = top.iter().take(3).map(|p| format!("{} {:.1} GB", p.name(), p.footprint as f64 / GIB)).collect();
-                let minutes = left.ceil().max(1.0);
-                let body = format!("At this pace memory and disk run out in about {:.0} min (memory {}% free, disk {} free). Largest: {}", minutes, s.free_pct, gb(s.disk_free), names.join(", "));
+                let body = format!("{}. Largest: {}", what, names.join(", "));
                 warn!("Enforcer: running out of room: {}", body);
                 mark_attention(&format!("running out of room: {}", body));
-                ctx.notify(AlertLevel::Critical, true, "Mac running out of room", &body, &format!("Your Mac will run out of memory in about {:.0} minutes at this pace.", minutes));
+                ctx.notify(AlertLevel::Critical, true, "Mac running out of room", &body, &spoken);
             }
         }
         if drill.is_none() {
@@ -681,7 +725,7 @@ mod tests {
         EnforcerConfig::default()
     }
     fn s(t: u64, level: u32, free: u32, swap_gb: f64, disk_gb: f64) -> Sample {
-        Sample { level, free_pct: free, swap_used: (swap_gb * GB as f64) as u64, disk_free: (disk_gb * GB as f64) as u64, t }
+        Sample { level, free_pct: free, swap_used: (swap_gb * GB as f64) as u64, disk_free: (disk_gb * GB as f64) as u64, slots_pct: 0, t }
     }
 
     #[test]
@@ -744,11 +788,19 @@ mod tests {
     }
 
     #[test]
-    fn parsers_read_real_output() {
-        assert_eq!(parse_free_pct("System-wide memory free percentage: 63%\n"), Some(63));
-        assert_eq!(parse_swap_used("total = 8192.00M  used = 7336.38M  free = 855.62M  (encrypted)"), Some((7336.38 * 1048576.0) as u64));
-        let df = "Filesystem 1024-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3s5 239362496 178000000 29884416 86% 2800000 300000000 1% /System/Volumes/Data\n";
-        assert_eq!(parse_df_avail(df), Some(29884416 * 1024));
+    fn full_compressor_slots_warn_and_then_stop_a_job() {
+        let at = |t, pct| Sample { slots_pct: pct, ..s(t, 2, 40, 9.0, 41.0) };
+        assert_eq!(room_warning(&[at(0, 31)], 16.0), None);
+        assert!(room_warning(&[at(0, 70)], 16.0).unwrap().0.contains("70%"));
+        assert_eq!(decide(&[at(0, 90)], &cfg()), None);
+        assert!(decide(&[at(0, 90), at(5, 91)], &cfg()).unwrap().contains("slots"));
+    }
+
+    #[test]
+    fn the_mac_is_read_from_the_kernel() {
+        let now = sample(0);
+        assert!((1..=100).contains(&now.free_pct) && [1, 2, 4].contains(&now.level), "{now:?}");
+        assert!(now.disk_free > 0 && now.disk_free < u64::MAX && (1..100).contains(&now.slots_pct), "{now:?}");
     }
 
     // The readings of 2026-12-11 (sentinel log, local time): 20:59:28 and 21:04:38.
