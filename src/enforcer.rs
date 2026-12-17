@@ -225,10 +225,52 @@ struct Watch {
 /// How much more a job may grow after somebody has resumed it, before it is paused again.
 const ROOM_AFTER_RESUME_GB: f64 = 2.0;
 
-/// Is this job, at `gb`, to be paused now? A job that was paused and then resumed gets to run, until it has grown by
-/// `ROOM_AFTER_RESUME_GB` more. Without the second pause, one `kill -CONT` lifted the ceiling for the rest of its life.
-fn due_for_pause(gb: f64, ceiling: f64, paused_at: Option<f64>, frozen: bool) -> bool {
-    !frozen && gb >= ceiling && paused_at.map_or(true, |at| gb >= at + ROOM_AFTER_RESUME_GB)
+/// A job this large is paused even when it has stopped growing, unless its limit was raised above this.
+const LARGE_ANYWAY_GB: f64 = 10.0;
+/// With less than this much of the memory free, a job past its limit is paused even when it has stopped growing.
+const SHORT_FREE_PCT: u32 = 25;
+
+/// Why this job is to be paused now, or None. Being past its limit is not enough: a job that has loaded what it needs
+/// and stopped growing, on a Mac with memory to spare, is left to do its work. A job that was paused and then resumed
+/// gets to run until it has grown by `ROOM_AFTER_RESUME_GB` more.
+fn why_pause(gb: f64, limit: f64, paused_at: Option<f64>, frozen: bool, growing: bool, free_pct: u32) -> Option<String> {
+    if frozen || gb < limit || paused_at.map_or(false, |at| gb < at + ROOM_AFTER_RESUME_GB) {
+        return None;
+    }
+    if growing {
+        Some(format!("it is past {:.0} GB and still growing", limit))
+    } else if free_pct < SHORT_FREE_PCT {
+        Some(format!("it is past {:.0} GB and the Mac has only {}% of its memory free", limit, free_pct))
+    } else if gb >= LARGE_ANYWAY_GB.max(limit) {
+        Some(format!("{:.0} GB is too much of a 16 GB Mac for one job", gb))
+    } else {
+        None
+    }
+}
+
+/// Has the job grown over the last quarter of a minute? One that has not been watched that long counts as growing.
+pub fn still_growing(samples: &VecDeque<(u64, u64)>) -> bool {
+    let Some(&(now, size)) = samples.back() else { return true };
+    match samples.iter().rev().find(|(t, _)| now.saturating_sub(*t) >= 15) {
+        Some(&(_, before)) => size.saturating_sub(before) >= GB / 5,
+        None => true,
+    }
+}
+
+/// The shell of the Claude Code command that is waiting for `job`, if one is. While it waits, the session that ran the
+/// command can do nothing, not even read why its job was paused. Ending this shell gives the session its turn back and
+/// leaves the job frozen with its work intact (tried 2026-12-17: the job finished after a `kill -CONT`).
+pub fn waiting_shell(job: i32, map: &HashMap<i32, &ProcInfo>, args: impl Fn(i32) -> Option<String>) -> Option<i32> {
+    let chain = procs::ancestry(job, map);
+    let session = chain.iter().position(|a| map.get(a).map_or(false, |p| p.is_claude()))?;
+    if session < 2 {
+        return None; // the job is the session's own child: there is no shell in between
+    }
+    let shell = chain[session - 1];
+    let is_shell = map.get(&shell).map_or(false, |p| matches!(p.name(), "zsh" | "bash" | "sh"));
+    // Claude Code starts every command in a shell that sources one of its snapshot files; an MCP server's wrapper does not.
+    let runs_a_command = args(shell).map_or(false, |a| a.contains("shell-snapshots/snapshot-"));
+    (is_shell && runs_a_command).then_some(shell)
 }
 
 /// Per-job ceilings he raised on his word: ~/.local/state/system-sentinel/allow.json, {"<pid>": <GB>}.
@@ -403,7 +445,7 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
     let mut cpu_watch = crate::cpu::CpuWatch::new(cfg.cpu_flag_percent, cfg.cpu_flag_seconds);
     let (warn_gb, ceiling_gb) = if drill.is_some() { (0.5, 1.0) } else { (cfg.warn_gb, cfg.ceiling_gb) };
     info!(
-        "Enforcer armed: every {}s; warns about a job past {:.1} GB and growing, pauses one past {:.1} GB, flags a session whose programs use {:.0} % CPU for {}s; at critical (memory <{}% free twice, pressure critical twice, disk <{} GB, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
+        "Enforcer armed: every {}s; warns about a job past {:.1} GB and growing, pauses one past {:.1} GB that is still growing, flags a session whose programs use {:.0} % CPU for {}s; at critical (memory <{}% free twice, pressure critical twice, disk <{} GB, or swap +{} GB in {}s) stops the largest job; apps and system never{}{}",
         cfg.interval_seconds, warn_gb, ceiling_gb, cfg.cpu_flag_percent, cfg.cpu_flag_seconds, cfg.min_free_pct, cfg.min_disk_gb, cfg.max_swap_growth_gb,
         cfg.swap_window_seconds, if cfg.dry_run { " (dry run)" } else { "" }, if drill.is_some() { " (DRILL)" } else { "" }
     );
@@ -500,10 +542,11 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 }
             }
             let own_budget = under_memcap(p.pid, &map) || plan.map_or(false, |(_, by)| by == "memcap");
-            if k == Kind::Job && !own_budget && due_for_pause(fp, ceiling, w.paused_at, p.stopped) {
+            let why = if k == Kind::Job && !own_budget { why_pause(fp, ceiling, w.paused_at, p.stopped, still_growing(&w.samples), s.free_pct) } else { None };
+            if let Some(why) = why {
                 w.paused_at = Some(fp);
                 let tree = procs::subtree(p.pid, &all);
-                let msg = format!("Paused {} (pid {}) at {:.1} GB, {}, {}", p.name(), p.pid, fp, from, tag);
+                let msg = format!("Paused {} (pid {}) at {:.1} GB because {}, {}, {}", p.name(), p.pid, fp, why, from, tag);
                 if cfg.dry_run {
                     warn!("Enforcer (dry run) would have: {}", msg);
                     continue;
@@ -512,10 +555,17 @@ pub async fn run_loop(config: Config, drill: Option<Drill>) {
                 signal_all(&tree, libc::SIGSTOP);
                 let (resume, stop) = pause_advice(&tree);
                 if drill.is_none() {
-                    mark_attention(&format!("paused {} at {:.1} GB, {}, {}. Resume: {}; stop: {}", p.name(), fp, from, tag, resume, stop));
+                    mark_attention(&format!("paused {} at {:.1} GB because {}, {}, {}. Resume: {}; stop: {}", p.name(), fp, why, from, tag, resume, stop));
                 }
-                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB, {}, {}. Resume: {}", p.name(), fp, from, tag, resume), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
-                flag_session(&sid, &format!("system-sentinel paused your {} (pid {}), and everything it started, at {:.1} GB, growing {:.1} GB/min: past the {:.0} GB ceiling for one job. Its memory is still held. Stop all of it (`{}`) unless you know it stays small, then rewrite it to stream its output instead of holding it all; `{}` resumes it. Raise the ceiling only on Fredrik's word: `system-sentinel --allow {} <GB>`.", p.name(), p.pid, fp, rate, ceiling, stop, resume, p.pid));
+                let shell = if sid.is_empty() { None } else { waiting_shell(p.pid, &map, procs::args) };
+                let unstuck = if shell.is_some() { " Your command was waiting for it, so I ended the command to let you read this; nothing after the job in that command has run." } else { "" };
+                // The message is left before the shell is ended: the session reads it the moment its command returns.
+                flag_session(&sid, &format!("system-sentinel paused your {} (pid {}) and everything it started: it held {:.1} GB (changing {:+.1} GB/min) and {}.{} Its work so far is intact, and this is yours to decide. If it is a leak or a mistake: `{}`. If it really needs the memory: `system-sentinel --allow {} <GB>`, then `{}` (up to 10 GB on your own judgment; ask Fredrik before more). Left frozen, it holds its memory.", p.name(), p.pid, fp, rate, why, unstuck, stop, p.pid, resume));
+                if let Some(shell) = shell {
+                    info!("Enforcer: ending the command that was waiting for pid {} (shell {}), so its session can act", p.pid, shell);
+                    unsafe { libc::kill(shell, libc::SIGKILL) };
+                }
+                ctx.notify(AlertLevel::Critical, false, "Memory: job paused", &format!("{} at {:.1} GB because {}, {}, {}. Resume: {}", p.name(), fp, why, from, tag, resume), &format!("Memory guard. I paused {} at {:.0} gigabytes.", p.name(), fp));
             } else if k == Kind::SessionRoot && fp >= ceiling && !w.said {
                 w.said = true;
                 ctx.notify(AlertLevel::Warning, false, "Memory: session large", &format!("{} session process at {:.1} GB, {}", p.name(), fp, from), "A Claude session is using a lot of memory.");
@@ -736,13 +786,43 @@ mod tests {
     }
 
     #[test]
+    fn a_job_is_paused_for_a_reason_and_not_for_its_size_alone() {
+        let why = |gb, growing, free| why_pause(gb, 6.0, None, false, growing, free);
+        assert_eq!(why(5.9, true, 40), None);
+        // 2026-12-17: a leaking replay, 6.1 GB and climbing 5.4 GB a minute
+        assert!(why(6.1, true, 40).unwrap().contains("still growing"));
+        assert_eq!(why(7.0, false, 45), None, "it loaded what it needs, stopped growing, and there is room");
+        assert!(why(7.0, false, 18).unwrap().contains("18% of its memory free"));
+        assert!(why(10.5, false, 45).unwrap().contains("too much of a 16 GB Mac"));
+        assert_eq!(why_pause(7.0, 6.0, None, true, true, 10), None, "already frozen");
+    }
+
+    #[test]
     fn a_resumed_job_is_paused_again_if_it_keeps_growing() {
-        assert!(!due_for_pause(5.9, 6.0, None, false));
-        assert!(due_for_pause(6.1, 6.0, None, false));
-        assert!(!due_for_pause(6.1, 6.0, Some(6.1), true), "already frozen");
-        assert!(!due_for_pause(6.4, 6.0, Some(6.1), false), "just resumed: it gets to run");
-        assert!(due_for_pause(8.2, 6.0, Some(6.1), false), "resumed and 2 GB bigger: the ceiling still means something");
-        assert!(!due_for_pause(8.2, 12.0, Some(6.1), false), "a ceiling raised on his word holds");
+        assert_eq!(why_pause(6.4, 6.0, Some(6.1), false, true, 40), None, "just resumed: it gets to run");
+        assert!(why_pause(8.2, 6.0, Some(6.1), false, true, 40).is_some(), "2 GB bigger: the limit still means something");
+        assert_eq!(why_pause(8.2, 12.0, Some(6.1), false, true, 40), None, "a raised limit holds");
+    }
+
+    #[test]
+    fn growing_is_read_from_the_last_quarter_minute() {
+        let at = |points: &[(u64, f64)]| still_growing(&points.iter().map(|(t, gb)| (*t, (gb * GB as f64) as u64)).collect());
+        assert!(at(&[(0, 5.0), (15, 6.0)]));
+        assert!(!at(&[(0, 3.0), (5, 6.9), (10, 7.0), (25, 7.05)]), "it grew fast earlier and has settled");
+        assert!(at(&[(0, 6.5), (5, 6.5)]), "seen too briefly to call it settled");
+    }
+
+    #[test]
+    fn the_command_waiting_for_a_job_is_found() {
+        let t = tree(); // claude 12372 > zsh 20000 > Python 21312 > rg 21313
+        let map = procs::by_pid(&t);
+        let tool = |pid: i32| Some(if pid == 20000 { "/bin/zsh -c source /Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'python3 job.py'" } else { "" }.to_string());
+        assert_eq!(waiting_shell(21312, &map, tool), Some(20000));
+        assert_eq!(waiting_shell(21313, &map, tool), Some(20000), "a grandchild of that shell too");
+        assert_eq!(waiting_shell(20000, &map, tool), None, "nothing between it and its session");
+        assert_eq!(waiting_shell(36671, &map, tool), None, "no session above it");
+        let wrapper = |_: i32| Some("/bin/zsh /Users/x/.local/bin/some-mcp-server".to_string());
+        assert_eq!(waiting_shell(21312, &map, wrapper), None, "a shell that is not a session's command is left alone");
     }
 
     #[test]

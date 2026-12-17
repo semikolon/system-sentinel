@@ -29,10 +29,15 @@ whatever a session, a terminal or an agent started). Then:
   already on his screen, so it gets no second notice; every warning and pause says *planned: <what>* or *not announced in
   advance* (his words 2026-12-15: "also when something is using the GPU or CPU or memory intensely and it's planned, I
   should be made aware always");
-- a job past 6 GB is paused (SIGSTOP, with its children), whatever the Mac's state: the per-process limit macOS does
-  not offer. The notice gives the commands that resume or stop the job *and* its children (a signal to the job alone
-  leaves the children frozen). A resumed job is paused again if it grows another 2 GB. The session that started it is told at its next tool call (`/tmp/claude-verify-flag-<session>.txt`). A job
-  under `memcap` (found by name, or by an announcement with `by: memcap`) keeps memcap's own budget; `system-sentinel --allow <pid> <GB>` raises one job's ceiling on his word;
+- a job past 6 GB is paused (SIGSTOP, with its children) if it is still growing, if less than a quarter of the memory is
+  free, or if it has reached 10 GB; one that has settled between 6 and 10 GB with memory to spare is left to work. A
+  resumed job is paused again if it grows another 2 GB. A job under `memcap` (found by name, or by an announcement with
+  `by: memcap`) keeps memcap's own budget;
+- the session that started a paused job is told why, with the commands that stop it or raise its limit
+  (`system-sentinel --allow <pid> <GB>`) and resume it, job and children together (a signal to the job alone leaves the
+  children frozen). If one of the session's commands is waiting for the job, the watcher ends that command's shell, and
+  only the shell: otherwise the session could not read anything until the command timed out. The job stays frozen with
+  its work intact, so the session can overrule the pause;
 - when the Mac is critically short (kernel memory pressure critical twice in a row, memory under 10 % free twice, disk
   under 10 GB free, or swap grown by more than 3 GB in two minutes while memory is under 20 % free), the largest job of
   1 GB or more is stopped (SIGTERM and SIGCONT, then SIGKILL after five seconds, with its children); a session process
